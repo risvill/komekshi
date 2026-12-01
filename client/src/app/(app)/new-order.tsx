@@ -22,6 +22,7 @@ import {
   ActivityIndicator,
   Alert,
   Keyboard,
+  LayoutAnimation,
   Platform,
   Pressable,
   ScrollView,
@@ -40,6 +41,9 @@ import { getProducts } from '@/services/productsService';
 import { Product } from '@/types/product';
 import { createOrder } from '@/services/ordersService';
 import { OrderItem } from '@/types/orderItem';
+import type { DeliveryType } from '@/types/order';
+import DeliveryMethodSelector from '@/components/DeliveryMethodSelector';
+import DeliveryAddressSelector, { type DeliveryAddressValue } from '@/components/DeliveryAddressSelector';
 
 function formatPhoneNumber(phone: string) {
   const digits = phone.replace(/\D/g, '');
@@ -177,6 +181,30 @@ export default function NewOrder() {
 
   const [orderDate, setOrderDate] = useState('');
   const [orderTime, setOrderTime] = useState('');
+  const [deliveryType, setDeliveryType] = useState<DeliveryType>(null);
+  const [addressSelection, setAddressSelection] = useState<{
+    clientId: string | null;
+    value: DeliveryAddressValue | null;
+  } | null>(null);
+
+  const addressClientId = selectedClientId ?? null;
+  const deliveryAddress = addressSelection?.clientId === addressClientId
+    ? addressSelection.value
+    : null;
+
+  useEffect(() => {
+    setAddressSelection((current) =>
+      current?.clientId === addressClientId ? current : null
+    );
+  }, [addressClientId]);
+
+  const handleDeliveryChange = (next: DeliveryType) => {
+    if (next === deliveryType) return;
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setDeliveryType(next);
+    if (next !== 'DELIVERY') setAddressSelection(null);
+  };
+
 
   const [discountType, setDiscountType] = useState<
     'PERCENT' | 'FIXED' | null
@@ -375,11 +403,21 @@ export default function NewOrder() {
       return;
     }
 
+    if (deliveryType === 'DELIVERY' && !deliveryAddress?.address.trim()) {
+      Alert.alert('Ошибка', 'Укажите адрес доставки');
+      return;
+    }
+
     try {
       setCreating(true);
 
       const newOrder = await createOrder(token, {
         client_id: selectedClientId ?? undefined,
+        delivery_type: deliveryType,
+        address: deliveryType === 'DELIVERY' ? deliveryAddress?.address ?? null : null,
+        address_id: deliveryType === 'DELIVERY' ? deliveryAddress?.address_id ?? null : null,
+        address_label: deliveryType === 'DELIVERY' ? deliveryAddress?.address_label ?? null : null,
+        save_address: deliveryType === 'DELIVERY' && Boolean(selectedClientId) && Boolean(deliveryAddress?.save_address),
 
         order_date: orderDate || undefined,
         order_time: orderTime || undefined,
@@ -781,6 +819,26 @@ export default function NewOrder() {
               )}
             </View>
           )}
+
+          {/* ПОЛУЧЕНИЕ ЗАКАЗА */}
+
+          <View style={styles.deliverySection}>
+            <DeliveryMethodSelector
+              value={deliveryType}
+              onChange={handleDeliveryChange}
+              disabled={creating}
+            />
+            {deliveryType === 'DELIVERY' && token && (
+              <DeliveryAddressSelector
+                key={addressClientId ?? 'no-client'}
+                token={token}
+                clientId={selectedClientId}
+                value={deliveryAddress}
+                onChange={(value) => setAddressSelection({ clientId: addressClientId, value })}
+                disabled={creating}
+              />
+            )}
+          </View>
 
           {/* СКИДКА */}
 
@@ -1208,8 +1266,13 @@ const styles = StyleSheet.create({
     color: '#111111',
   },
 
-  discountSectionLabel: {
+  deliverySection: {
     marginTop: 20,
+    gap: 12,
+  },
+
+  discountSectionLabel: {
+    marginTop: 5,
   },
 
   discountTypes: {

@@ -11,8 +11,13 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { router, useLocalSearchParams } from 'expo-router';
-import { useEffect, useState } from 'react';
+import {
+  EditIcon,
+  CopyIcon,
+} from '@/components/OrderActionIcons';
+
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { useCallback, useEffect, useState } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 
 import * as Clipboard from 'expo-clipboard';
@@ -339,7 +344,8 @@ export default function OrderDetails() {
     };
   }, []);
 
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
+    let active = true;
     const loadOrder = async () => {
       if (!token || !id) {
         return;
@@ -356,6 +362,7 @@ export default function OrderDetails() {
             (item) => item.id === id
           );
 
+        if (!active) return;
         setOrder(
           foundOrder ?? null
         );
@@ -366,6 +373,7 @@ export default function OrderDetails() {
             id
           );
 
+        if (!active) return;
         setTasks(orderTasks);
 
         const orderPayments =
@@ -374,6 +382,7 @@ export default function OrderDetails() {
             id
           );
 
+        if (!active) return;
         setPayments(
           orderPayments
         );
@@ -381,10 +390,12 @@ export default function OrderDetails() {
         const userAccounts =
           await getAccounts(token);
 
+        if (!active) return;
         setAccounts(
           userAccounts
         );
       } catch (error) {
+        if (!active) return;
         console.error(
           'Failed to load order:',
           error
@@ -395,12 +406,13 @@ export default function OrderDetails() {
           'Не удалось загрузить заказ'
         );
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     };
 
     loadOrder();
-  }, [token, id]);
+    return () => { active = false; };
+  }, [token, id]));
 
   const handleStatusChange =
     async (status: string) => {
@@ -758,9 +770,14 @@ export default function OrderDetails() {
   const hasAdditionalInfo =
     Boolean(
       orderDate ||
+      orderTime ||
       order.address ||
-      order.wishes
+      order.delivery_type
     );
+
+  const canEdit = [
+    'DRAFT', 'ACCEPTED', 'IN_PROGRESS', 'AWAITING_PICKUP',
+  ].includes(order.status);
 
   const hasDiscount =
     Boolean(
@@ -783,6 +800,20 @@ export default function OrderDetails() {
         <Pressable onPress={() => router.back()} hitSlop={10}>
           <Text style={styles.backButtonText}>←</Text>
         </Pressable>
+        <View style={styles.navigationActions}>
+          {canEdit && (
+            <Pressable
+              onPress={() => router.push({
+                pathname: '/edit-order',
+                params: { id: order.id },
+              })}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Редактировать заказ"
+            >
+              <EditIcon size={26} color="#555555" />
+            </Pressable>
+          )}
         <Pressable
           onPress={handleRepeatOrder}
           disabled={repeatingOrder}
@@ -796,6 +827,7 @@ export default function OrderDetails() {
             <Ionicons name="copy-outline" size={22} color="#555555" />
           )}
         </Pressable>
+        </View>
       </View>
 
       {/* HEADER */}
@@ -890,7 +922,7 @@ export default function OrderDetails() {
               Дополнительная информация:
             </Text>
 
-            {orderDate && (
+            {(orderDate || orderTime) && (
               <View
                 style={
                   styles.infoRow
@@ -909,10 +941,19 @@ export default function OrderDetails() {
                     styles.infoValue
                   }
                 >
-                  {orderDate}
+                  {orderDate || ''}
                   {orderTime
-                    ? `, ${orderTime}`
+                    ? `${orderDate ? ', ' : ''}${orderTime}`
                     : ''}
+                </Text>
+              </View>
+            )}
+
+            {order.delivery_type && (
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>ПОЛУЧЕНИЕ ЗАКАЗА</Text>
+                <Text style={styles.infoValue}>
+                  {order.delivery_type === 'DELIVERY' ? 'Доставка' : 'Самовывоз'}
                 </Text>
               </View>
             )}
@@ -941,29 +982,6 @@ export default function OrderDetails() {
               </View>
             )}
 
-            {order.wishes && (
-              <View
-                style={
-                  styles.infoRowLast
-                }
-              >
-                <Text
-                  style={
-                    styles.infoLabel
-                  }
-                >
-                  ПОЖЕЛАНИЯ
-                </Text>
-
-                <Text
-                  style={
-                    styles.infoValue
-                  }
-                >
-                  {order.wishes}
-                </Text>
-              </View>
-            )}
           </View>
         )}
       </View>
@@ -2083,6 +2101,12 @@ export default function OrderDetails() {
 }
 
 const styles = StyleSheet.create({
+  navigationActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 20,
+  },
+
   navigationRow: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -28,7 +28,13 @@ import {
   ClientDetails,
   getClientDetails,
   updateClient,
+  createClientAddress,
+  updateClientAddress,
+  deleteClientAddress,
 } from '@/services/clientsService';
+
+import type { ClientAddress } from '@/types/client';
+import { Ionicons } from '@expo/vector-icons';
 
 export default function ClientDetailsScreen() {
   const { token } = useAuth();
@@ -42,6 +48,12 @@ export default function ClientDetailsScreen() {
 
   const [clientName, setClientName] = useState('');
   const [clientPhone, setClientPhone] = useState('');
+  const [addressModal, setAddressModal] = useState(false);
+  const [editingAddress, setEditingAddress] = useState<ClientAddress | null>(null);
+  const [addressLabel, setAddressLabel] = useState('');
+  const [addressText, setAddressText] = useState('');
+  const [savingAddress, setSavingAddress] = useState(false);
+  const [deletingAddress, setDeletingAddress] = useState<string | null>(null);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
 
   useEffect(() => {
@@ -150,6 +162,77 @@ export default function ClientDetailsScreen() {
     }
   };
 
+  const openAddressModal = (address?: ClientAddress) => {
+    setEditingAddress(address ?? null);
+    setAddressLabel(address?.label ?? '');
+    setAddressText(address?.address ?? '');
+    setKeyboardHeight(0);
+    setAddressModal(true);
+  };
+
+  const closeAddressModal = () => {
+    if (savingAddress) return;
+    Keyboard.dismiss();
+    setAddressModal(false);
+    setKeyboardHeight(0);
+  };
+
+  const saveAddress = async () => {
+    if (!token || !id || savingAddress) return;
+    if (!addressText.trim()) {
+      Alert.alert('Ошибка', 'Введите адрес');
+      return;
+    }
+    setSavingAddress(true);
+    try {
+      const payload = { label: addressLabel.trim() || null, address: addressText.trim() };
+      const saved = editingAddress
+        ? await updateClientAddress(token, id, editingAddress.id, payload)
+        : await createClientAddress(token, id, payload);
+      setData(current => {
+        if (!current) return current;
+        const previous = current.addresses ?? [];
+        const addresses = editingAddress
+          ? previous.map(a => a.id === saved.id ? saved : a)
+          : [...previous, saved];
+        addresses.sort((a, b) => {
+          const used = (b.last_used_at ? Date.parse(b.last_used_at) : 0) - (a.last_used_at ? Date.parse(a.last_used_at) : 0);
+          return used || Date.parse(b.created_at) - Date.parse(a.created_at);
+        });
+        return { ...current, addresses, latest_address: addresses[0]?.address ?? null };
+      });
+      Keyboard.dismiss();
+      setAddressModal(false);
+      setKeyboardHeight(0);
+    } catch (error) {
+      Alert.alert('Ошибка', error instanceof Error ? error.message : 'Не удалось сохранить адрес');
+    } finally {
+      setSavingAddress(false);
+    }
+  };
+
+  const confirmDeleteAddress = (address: ClientAddress) => {
+    if (!token || !id || deletingAddress) return;
+    Alert.alert('Удалить адрес?', 'Адрес исчезнет из списка клиента. Адреса в существующих заказах сохранятся.', [
+      { text: 'Отмена', style: 'cancel' },
+      { text: 'Удалить', style: 'destructive', onPress: async () => {
+        setDeletingAddress(address.id);
+        try {
+          await deleteClientAddress(token, id, address.id);
+          setData(current => {
+            if (!current) return current;
+            const addresses = (current.addresses ?? []).filter(a => a.id !== address.id);
+            return { ...current, addresses, latest_address: addresses[0]?.address ?? null };
+          });
+        } catch (error) {
+          Alert.alert('Ошибка', error instanceof Error ? error.message : 'Не удалось удалить адрес');
+        } finally {
+          setDeletingAddress(null);
+        }
+      } },
+    ]);
+  };
+
   if (loading) {
     return (
       <View style={styles.center}>
@@ -168,7 +251,10 @@ export default function ClientDetailsScreen() {
     );
   }
 
-  const { client, orders, latest_address } = data;
+  const { client, orders, addresses = [] } = data;
+  const sortedOrders = [...orders].sort((a, b) =>
+    getOrderDate(b).getTime() - getOrderDate(a).getTime()
+  );
 
   return (
     <SafeAreaView style={{ flex: 1 }} edges={['top']}>
@@ -202,18 +288,36 @@ export default function ClientDetailsScreen() {
           )}
         </View>
 
-        <Text style={styles.sectionTitle}>
-          КОНТАКТНАЯ ИНФОРМАЦИЯ
-        </Text>
-
-        <View style={styles.infoCard}>
-          <Text style={styles.infoLabel}>
-            ПОСЛЕДНИЙ АДРЕС
-          </Text>
-
-          <Text style={styles.infoValue}>
-            {latest_address || 'Адрес ещё не указан'}
-          </Text>
+        <View style={styles.addressHeader}>
+          <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>АДРЕСА</Text>
+          <Pressable onPress={() => openAddressModal()} disabled={!!deletingAddress} hitSlop={10} accessibilityLabel="Добавить адрес">
+            <Ionicons name="add" size={25} color="#208AEF" />
+          </Pressable>
+        </View>
+        <View style={styles.addressList}>
+          {addresses.length === 0 ? (
+            <Pressable style={styles.addressRow} onPress={() => openAddressModal()}>
+              <Text style={styles.addressValue}>Добавить первый адрес</Text>
+              <Ionicons name="add" size={20} color="#888888" />
+            </Pressable>
+          ) : addresses.map(address => (
+            <Pressable key={address.id} style={styles.addressRow}
+              disabled={!!deletingAddress}
+              onPress={() => Alert.alert(address.label || 'Адрес', address.address, [
+                { text: 'Изменить', onPress: () => openAddressModal(address) },
+                { text: 'Удалить', style: 'destructive', onPress: () => confirmDeleteAddress(address) },
+                { text: 'Отмена', style: 'cancel' },
+              ])}>
+              <View style={styles.addressIcon}>
+                <Ionicons name={/дом|home/i.test(address.label || '') ? 'home-outline' : 'location-outline'} size={21} color="#666666" />
+              </View>
+              <View style={styles.addressMain}>
+                <Text style={styles.addressName}>{address.label || 'Адрес'}</Text>
+                <Text style={styles.addressValue}>{address.address}</Text>
+              </View>
+              {deletingAddress === address.id ? <ActivityIndicator size="small" /> : <Ionicons name="chevron-forward" size={16} color="#AAAAAA" />}
+            </Pressable>
+          ))}
         </View>
 
         <View style={styles.ordersHeader}>
@@ -239,74 +343,40 @@ export default function ClientDetailsScreen() {
           </View>
         ) : (
           <View style={styles.ordersList}>
-            {orders.map((order) => (
-              <Pressable
-                key={order.id}
-                style={styles.orderCard}
-                onPress={() =>
-                  router.push({
-                    pathname: '/order-details',
-                    params: { id: order.id },
-                  })
-                }
-              >
-                <View style={styles.orderTop}>
-                  <View style={styles.orderMain}>
-                    <Text style={styles.orderDate}>
-                      {formatOrderDate(
-                        order.order_date,
-                        order.created_at
-                      )}
-                    </Text>
-
-                    <Text style={styles.orderId}>
-                      Заказ #
-                      {order.id.slice(0, 8).toUpperCase()}
-                    </Text>
-                  </View>
-
-                  <Text style={styles.orderTotal}>
-                    {order.total} ₸
-                  </Text>
+            {sortedOrders.map((order, index) => {
+              const date = getOrderDate(order);
+              const previous = index > 0 ? getOrderDate(sortedOrders[index - 1]) : null;
+              const newMonth = !previous || previous.getMonth() !== date.getMonth() || previous.getFullYear() !== date.getFullYear();
+              const month = date.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }).replace(/\s*г\.$/, '');
+              const color = getStatusTextStyle(order.status).color;
+              return (
+                <View key={order.id}>
+                  {newMonth && <Text style={styles.monthHeading}>{month.charAt(0).toUpperCase() + month.slice(1)}</Text>}
+                  <Pressable style={styles.timelineRow} onPress={() => router.push({ pathname: '/order-details', params: { id: order.id } })}>
+                    <View style={styles.timelineDate}>
+                      <Text style={styles.timelineDay}>{date.getDate()}</Text>
+                      <Text style={styles.timelineMonth}>{MONTHS[date.getMonth()]}</Text>
+                    </View>
+                    <View style={styles.timelineCard}>
+                      <View style={styles.timelineItems}>
+                        {order.items.map(item => (
+                          <Text key={item.id} style={styles.timelineItem}>
+                            {item.name} · {item.quantity} {item.unit === 'portion' ? 'порц.' : 'шт.'}
+                          </Text>
+                        ))}
+                      </View>
+                      <View style={styles.timelineRight}>
+                        <Text style={styles.timelineTotal}>{formatMoney(order.total)} ₸</Text>
+                        <View style={styles.timelineStatus}>
+                          <Ionicons name={getStatusIcon(order.status)} size={12} color={color} />
+                          <Text style={[styles.timelineStatusText, { color }]}>{getStatusLabel(order.status)}</Text>
+                        </View>
+                      </View>
+                    </View>
+                  </Pressable>
                 </View>
-
-                <View style={styles.items}>
-                  {order.items.map((item) => (
-                    <Text
-                      key={item.id}
-                      style={styles.item}
-                    >
-                      {item.name}
-                      {' · '}
-                      {item.quantity}{' '}
-                      {item.unit === 'portion'
-                        ? 'порц.'
-                        : 'шт.'}
-                    </Text>
-                  ))}
-                </View>
-
-                <View style={styles.orderBottom}>
-                  <View
-                    style={[
-                      styles.statusBadge,
-                      getStatusStyle(order.status),
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.statusText,
-                        getStatusTextStyle(order.status),
-                      ]}
-                    >
-                      {getStatusLabel(order.status)}
-                    </Text>
-                  </View>
-
-                  <Text style={styles.arrow}>›</Text>
-                </View>
-              </Pressable>
-            ))}
+              );
+            })}
           </View>
         )}
       </ScrollView>
@@ -422,20 +492,60 @@ export default function ClientDetailsScreen() {
           </View>
         </View>
       </Modal>
+      <Modal visible={addressModal} transparent animationType="slide" onRequestClose={closeAddressModal}>
+        <View style={styles.bottomSheetOverlay}>
+          <Pressable style={styles.bottomSheetBackdrop} onPress={closeAddressModal} disabled={savingAddress} />
+          <View style={styles.bottomSheet}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>{editingAddress ? 'Изменить адрес' : 'Новый адрес'}</Text>
+              <Pressable style={styles.closeButton} onPress={closeAddressModal} disabled={savingAddress}>
+                <Text style={styles.closeText}>×</Text>
+              </Pressable>
+            </View>
+            <ScrollView style={styles.sheetScroll} contentContainerStyle={[styles.sheetContent, { paddingBottom: keyboardHeight > 0 ? keyboardHeight + 16 : 30 }]} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" showsVerticalScrollIndicator={false}>
+              <Text style={styles.inputLabel}>НАЗВАНИЕ (НЕОБЯЗАТЕЛЬНО)</Text>
+              <TextInput style={styles.input} value={addressLabel} onChangeText={setAddressLabel} placeholder="Дом, работа" placeholderTextColor="#999999" editable={!savingAddress} />
+              <Text style={styles.inputLabel}>АДРЕС</Text>
+              <TextInput style={[styles.input, styles.addressInput]} value={addressText} onChangeText={setAddressText} placeholder="Улица, дом, квартира" placeholderTextColor="#999999" multiline editable={!savingAddress} />
+              <View style={styles.sheetActions}>
+                <Pressable style={styles.cancelButton} onPress={closeAddressModal} disabled={savingAddress}><Text style={styles.cancelButtonText}>Отмена</Text></Pressable>
+                <Pressable style={[styles.saveButton, (savingAddress || !addressText.trim()) && styles.buttonDisabled]} onPress={() => void saveAddress()} disabled={savingAddress || !addressText.trim()}>
+                  {savingAddress ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.saveButtonText}>Сохранить</Text>}
+                </Pressable>
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
 
-function formatOrderDate(
-  orderDate: string | null,
-  createdAt: string
-) {
-  const date = new Date(orderDate || createdAt);
+const MONTHS = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
 
-  return date.toLocaleDateString('ru-RU', {
-    day: 'numeric',
-    month: 'long',
-  });
+function getOrderDate(order: ClientDetails['orders'][number]) {
+  const value = order.order_date;
+  const match = value?.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return new Date(value || order.created_at);
+}
+
+function formatMoney(value: string | number) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) : String(value);
+}
+
+function getStatusIcon(status: string): keyof typeof Ionicons.glyphMap {
+  switch (status) {
+    case 'DRAFT': return 'document-text-outline';
+    case 'ACCEPTED': return 'checkmark-outline';
+    case 'IN_PROGRESS': return 'time-outline';
+    case 'AWAITING_PICKUP': return 'bag-handle-outline';
+    case 'COMPLETED': return 'checkmark-circle-outline';
+    case 'CANCELLED': return 'close-circle-outline';
+    default: return 'ellipse-outline';
+  }
 }
 
 function getStatusLabel(status: string) {
@@ -454,29 +564,6 @@ function getStatusLabel(status: string) {
       return 'Отменён';
     default:
       return status;
-  }
-}
-
-function getStatusStyle(status: string) {
-  switch (status) {
-    case 'DRAFT':
-      return { backgroundColor: '#EAEAEA' };
-
-    case 'ACCEPTED':
-    case 'IN_PROGRESS':
-      return { backgroundColor: '#E8F1FA' };
-
-    case 'AWAITING_PICKUP':
-      return { backgroundColor: '#F4EFE2' };
-
-    case 'COMPLETED':
-      return { backgroundColor: '#E8F3EC' };
-
-    case 'CANCELLED':
-      return { backgroundColor: '#F3E8E8' };
-
-    default:
-      return { backgroundColor: '#EAEAEA' };
   }
 }
 
@@ -504,6 +591,28 @@ function getStatusTextStyle(status: string) {
 }
 
 const styles = StyleSheet.create({
+  monthHeading: { fontSize: 13, fontWeight: '500', color: '#888888', marginTop: 12, marginBottom: 12, marginLeft: 4 },
+  timelineRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, marginBottom: 9 },
+  timelineDate: { width: 34, alignItems: 'center', paddingTop: 10 },
+  timelineDay: { fontSize: 22, fontWeight: '600', color: '#111111', fontVariant: ['tabular-nums'] },
+  timelineMonth: { fontSize: 12, color: '#888888' },
+  timelineCard: { flex: 1, flexDirection: 'row', alignItems: 'flex-start', backgroundColor: '#F5F5F5', borderRadius: 16, padding: 12, gap: 8, minHeight: 66 },
+  timelineItems: { flex: 1, minWidth: 0, gap: 4 },
+  timelineItem: { fontSize: 13, lineHeight: 19, color: '#444444' },
+  timelineRight: { width: 108, alignItems: 'flex-end', gap: 5 },
+  timelineTotal: { fontSize: 15, fontWeight: '600', color: '#111111', fontVariant: ['tabular-nums'], textAlign: 'right' },
+  timelineStatus: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 3 },
+  timelineStatusText: { fontSize: 11, flexShrink: 1, textAlign: 'right' },
+  addressHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
+  addressList: { gap: 8, marginBottom: 30 },
+  addressRow: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 12, backgroundColor: '#F5F5F5', borderRadius: 16 },
+  addressIcon: { width: 40, height: 40, borderRadius: 12, backgroundColor: '#EAEAEA', alignItems: 'center', justifyContent: 'center' },
+  addressDivider: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#DDDDDD' },
+  addressMain: { flex: 1 },
+  addressName: { fontSize: 15, fontWeight: '600', color: '#111111', marginBottom: 4 },
+  addressValue: { fontSize: 14, lineHeight: 20, color: '#333333' },
+  addressHint: { fontSize: 11, color: '#888888', marginTop: 5 },
+  addressInput: { height: 100, paddingTop: 14, paddingBottom: 14, textAlignVertical: 'top' },
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',

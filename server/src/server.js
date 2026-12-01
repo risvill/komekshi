@@ -134,6 +134,7 @@ app.get('/clients/:id', authMiddleware, async (req, res) => {
         o.total,
         o.order_date,
         o.order_time,
+        o.delivery_type,
         o.address,
         o.created_at,
 
@@ -171,13 +172,34 @@ app.get('/clients/:id', authMiddleware, async (req, res) => {
 
     const orders = ordersResult.rows;
 
-    const latestOrder = orders[0] || null;
+const addressesResult = await pool.query(
+  `
+  SELECT
+    id,
+    client_id,
+    label,
+    address,
+    last_used_at,
+    created_at,
+    updated_at
+  FROM client_addresses
+  WHERE client_id = $1
+  ORDER BY
+    last_used_at DESC NULLS LAST,
+    created_at DESC,
+    id
+  `,
+  [id]
+);
 
-    res.json({
-      client: clientResult.rows[0],
-      orders,
-      latest_address: latestOrder?.address || null,
-    });
+const addresses = addressesResult.rows;
+
+res.json({
+  client: clientResult.rows[0],
+  orders,
+  addresses,
+  latest_address: addresses[0]?.address || null,
+});
   } catch (error) {
     console.error('Failed to get client details:', error);
 
@@ -232,6 +254,370 @@ app.patch('/clients/:id', authMiddleware, async (req, res) => {
   }
 });
 
+// Получение сохранённых адресов клиента
+
+app.get('/clients/:id/addresses', authMiddleware, async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    const clientResult = await pool.query(
+      `SELECT id FROM clients
+       WHERE id = $1 AND user_id = $2`,
+      [id, req.user.id]
+    );
+
+    if (clientResult.rows.length === 0) {
+      return res.status(404).json({
+        message: 'Клиент не найден',
+      });
+    }
+
+    const result = await pool.query(
+      `
+      SELECT
+        id,
+        client_id,
+        label,
+        address,
+        last_used_at,
+        created_at,
+        updated_at
+      FROM client_addresses
+      WHERE client_id = $1
+      ORDER BY
+        last_used_at DESC NULLS LAST,
+        created_at DESC,
+        id
+      `,
+      [id]
+    );
+
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Failed to get client addresses:', error);
+
+    res.status(500).json({
+      message: 'Не удалось загрузить адреса клиента',
+    });
+  }
+});
+
+
+// Добавление адреса клиента
+
+app.post('/clients/:id/addresses', authMiddleware, async (req, res) => {
+  const { id } = req.params;
+  const { label, address } = req.body;
+
+  if (typeof address !== 'string' || !address.trim()) {
+    return res.status(400).json({
+      message: 'Укажите адрес',
+    });
+  }
+
+  if (label != null && typeof label !== 'string') {
+    return res.status(400).json({
+      message: 'Некорректное название адреса',
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `
+      INSERT INTO client_addresses (
+        client_id,
+        label,
+        address
+      )
+      SELECT
+        c.id,
+        $3,
+        $4
+      FROM clients c
+      WHERE c.id = $1
+        AND c.user_id = $2
+      RETURNING *
+      `,
+      [
+        id,
+        req.user.id,
+        label?.trim() || null,
+        address.trim(),
+      ]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        message: 'Клиент не найден',
+      });
+    }
+
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({
+        message: 'Такой адрес уже сохранён',
+      });
+    }
+
+    console.error('Failed to create client address:', error);
+
+    res.status(500).json({
+      message: 'Не удалось сохранить адрес',
+    });
+  }
+});
+
+
+// Редактирование адреса клиента
+
+app.patch(
+  '/clients/:id/addresses/:addressId',
+  authMiddleware,
+  async (req, res) => {
+    const { id, addressId } = req.params;
+    const { label, address } = req.body;
+
+    if (typeof address !== 'string' || !address.trim()) {
+      return res.status(400).json({
+        message: 'Укажите адрес',
+      });
+    }
+
+    if (label != null && typeof label !== 'string') {
+      return res.status(400).json({
+        message: 'Некорректное название адреса',
+      });
+    }
+
+    try {
+      const result = await pool.query(
+        `
+        UPDATE client_addresses ca
+        SET
+          label = $1,
+          address = $2,
+          updated_at = NOW()
+        FROM clients c
+        WHERE ca.id = $3
+          AND ca.client_id = $4
+          AND c.id = ca.client_id
+          AND c.user_id = $5
+        RETURNING ca.*
+        `,
+        [
+          label?.trim() || null,
+          address.trim(),
+          addressId,
+          id,
+          req.user.id,
+        ]
+      );
+
+      if (result.rows.length === 0) {
+        return res.status(404).json({
+          message: 'Адрес не найден',
+        });
+      }
+
+      res.json(result.rows[0]);
+    } catch (error) {
+      if (error.code === '23505') {
+        return res.status(409).json({
+          message: 'Такой адрес уже сохранён',
+        });
+      }
+
+      console.error('Failed to update client address:', error);
+
+      res.status(500).json({
+        message: 'Не удалось изменить адрес',
+      });
+    }
+  }
+);
+
+
+// Удаление адреса клиента
+
+app.delete(
+  '/clients/:id/addresses/:addressId',
+  authMiddleware,
+  async (req, res) => {
+    const { id, addressId } = req.params;
+
+    try {
+      const result = await pool.query(
+        `
+        DELETE FROM client_addresses ca
+        USING clients c
+        WHERE ca.id = $1
+          AND ca.client_id = $2
+          AND c.id = ca.client_id
+          AND c.user_id = $3
+        RETURNING ca.id
+        `,
+        [
+          addressId,
+          id,
+          req.user.id,
+        ]
+      );
+
+      if (result.rows.length === 0) {
+        return res.status(404).json({
+          message: 'Адрес не найден',
+        });
+      }
+
+      res.status(204).send();
+    } catch (error) {
+      console.error('Failed to delete client address:', error);
+
+      res.status(500).json({
+        message: 'Не удалось удалить адрес',
+      });
+    }
+  }
+);
+
+function orderValidationError(message) {
+  const error = new Error(message);
+  error.status = 400;
+  return error;
+}
+
+
+async function resolveOrderDelivery(db, userId, data) {
+  const {
+    client_id,
+    delivery_type,
+    address,
+    address_id,
+    address_label,
+    save_address = true,
+  } = data;
+
+  const deliveryType = delivery_type ?? null;
+  const clientId = client_id || null;
+
+  if (![null, 'PICKUP', 'DELIVERY'].includes(deliveryType)) {
+    throw orderValidationError(
+      'Недопустимый способ получения заказа'
+    );
+  }
+
+  if (clientId) {
+    const clientResult = await db.query(
+      `
+      SELECT id
+      FROM clients
+      WHERE id = $1
+        AND user_id = $2
+      `,
+      [clientId, userId]
+    );
+
+    if (clientResult.rows.length === 0) {
+      throw orderValidationError('Клиент не найден');
+    }
+  }
+
+  if (deliveryType !== 'DELIVERY') {
+    return {
+      deliveryType,
+      deliveryAddress: null,
+    };
+  }
+
+  // Используем ранее сохранённый адрес
+
+  if (address_id) {
+    if (!clientId) {
+      throw orderValidationError(
+        'Для выбора сохранённого адреса укажите клиента'
+      );
+    }
+
+    const result = await db.query(
+      `
+      UPDATE client_addresses ca
+      SET last_used_at = NOW()
+      FROM clients c
+      WHERE ca.id = $1
+        AND ca.client_id = $2
+        AND c.id = ca.client_id
+        AND c.user_id = $3
+      RETURNING ca.address
+      `,
+      [address_id, clientId, userId]
+    );
+
+    if (result.rows.length === 0) {
+      throw orderValidationError(
+        'Сохранённый адрес не найден'
+      );
+    }
+
+    return {
+      deliveryType,
+      deliveryAddress: result.rows[0].address,
+    };
+  }
+
+  // Используем новый адрес
+
+  if (typeof address !== 'string' || !address.trim()) {
+    throw orderValidationError(
+      'Укажите адрес доставки'
+    );
+  }
+
+  if (
+    address_label != null &&
+    typeof address_label !== 'string'
+  ) {
+    throw orderValidationError(
+      'Некорректное название адреса'
+    );
+  }
+
+  const deliveryAddress = address.trim();
+
+  // Сохраняем адрес в карточке клиента
+
+  if (clientId && save_address === true) {
+    await db.query(
+      `
+      INSERT INTO client_addresses (
+        client_id,
+        label,
+        address,
+        last_used_at
+      )
+      VALUES ($1, $2, $3, NOW())
+
+      ON CONFLICT (
+        client_id,
+        LOWER(TRIM(address))
+      )
+      DO UPDATE SET
+        last_used_at = NOW()
+      `,
+      [
+        clientId,
+        address_label?.trim() || null,
+        deliveryAddress,
+      ]
+    );
+  }
+
+  return {
+    deliveryType,
+    deliveryAddress,
+  };
+}
+
 app.get('/orders', authMiddleware, async (req, res) => {
   try {
     const result = await pool.query(
@@ -247,8 +633,8 @@ app.get('/orders', authMiddleware, async (req, res) => {
         o.total,
         o.order_date,
         o.order_time,
+        o.delivery_type,
         o.address,
-        o.wishes,
         o.created_at,
         o.updated_at,
         COALESCE(
@@ -259,7 +645,8 @@ app.get('/orders', authMiddleware, async (req, res) => {
               'name', oi.name,
               'quantity', oi.quantity,
               'price', oi.price,
-              'unit', oi.unit
+              'unit', oi.unit,
+              'pieces_per_portion', oi.pieces_per_portion
             )
           ) FILTER (WHERE oi.id IS NOT NULL),
           '[]'
@@ -291,15 +678,13 @@ app.get('/orders', authMiddleware, async (req, res) => {
 
 app.post('/orders', authMiddleware, async (req, res) => {
   const {
-    client_id,
-    discount_type,
-    discount_value,
-    order_date,
-    order_time,
-    address,
-    wishes,
-    items,
-  } = req.body;
+  client_id,
+  discount_type,
+  discount_value,
+  order_date,
+  order_time,
+  items,
+} = req.body;
 
   const client = await pool.connect();
 
@@ -330,37 +715,48 @@ app.post('/orders', authMiddleware, async (req, res) => {
     }
 
     total = Math.max(total, 0);
+    const {
+  deliveryType,
+  deliveryAddress,
+} = await resolveOrderDelivery(
+  client,
+  req.user.id,
+  req.body
+);
 
     const orderResult = await client.query(
-      `
-      INSERT INTO orders (
-        user_id,
-        client_id,
-        subtotal,
-        discount_type,
-        discount_value,
-        total,
-        order_date,
-        order_time,
-        address,
-        wishes
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-      RETURNING *
-      `,
-      [
-        req.user.id,
-        client_id || null,
-        subtotal,
-        discount_type || null,
-        discount_value || null,
-        total,
-        order_date || null,
-        order_time || null,
-        address || null,
-        wishes || null,
-      ]
-    );
+  `
+  INSERT INTO orders (
+    user_id,
+    client_id,
+    subtotal,
+    discount_type,
+    discount_value,
+    total,
+    order_date,
+    order_time,
+    delivery_type,
+    address
+  )
+  VALUES (
+    $1, $2, $3, $4, $5,
+    $6, $7, $8, $9, $10
+  )
+  RETURNING *
+  `,
+  [
+    req.user.id,
+    client_id || null,
+    subtotal,
+    discount_type || null,
+    discount_value || null,
+    total,
+    order_date || null,
+    order_time || null,
+    deliveryType,
+    deliveryAddress,
+  ]
+);
 
     const order = orderResult.rows[0];
 
@@ -424,16 +820,22 @@ app.post('/orders', authMiddleware, async (req, res) => {
 
     res.status(201).json(order);
   } catch (error) {
-    await client.query('ROLLBACK');
+  await client.query('ROLLBACK');
 
-    console.error('Failed to create order:', error);
-
-    res.status(500).json({
-      message: 'Не удалось создать заказ',
+  if (error.status === 400) {
+    return res.status(400).json({
+      message: error.message,
     });
-  } finally {
-    client.release();
   }
+
+  console.error('Failed to create order:', error);
+
+  res.status(500).json({
+    message: 'Не удалось создать заказ',
+  });
+} finally {
+  client.release();
+}
 });
 app.post('/orders/:id/repeat', authMiddleware, async (req, res) => {
   const { id } = req.params;
@@ -456,8 +858,8 @@ app.post('/orders/:id/repeat', authMiddleware, async (req, res) => {
         total,
         order_date,
         order_time,
-        address,
-        wishes
+        delivery_type,
+        address
       )
       SELECT
         user_id,
@@ -469,8 +871,8 @@ app.post('/orders/:id/repeat', authMiddleware, async (req, res) => {
         total,
         NULL,
         NULL,
-        address,
-        wishes
+        delivery_type,
+        address
       FROM orders
       WHERE id = $1
         AND user_id = $2
@@ -538,6 +940,416 @@ app.post('/orders/:id/repeat', authMiddleware, async (req, res) => {
     }
   }
 });
+
+app.patch('/orders/:id', authMiddleware, async (req, res) => {
+  const { id } = req.params;
+
+  const {
+    client_id,
+    discount_type,
+    discount_value,
+    order_date,
+    order_time,
+    items,
+  } = req.body;
+
+  let client;
+
+  try {
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+
+    // 1. Получаем существующий заказ
+
+    const orderResult = await client.query(
+      `
+      SELECT *
+      FROM orders
+      WHERE id = $1
+        AND user_id = $2
+      FOR UPDATE
+      `,
+      [id, req.user.id]
+    );
+
+    if (orderResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+
+      return res.status(404).json({
+        message: 'Заказ не найден',
+      });
+    }
+
+    const order = orderResult.rows[0];
+
+    // 2. Проверяем возможность редактирования
+
+    const editableStatuses = [
+      'DRAFT',
+      'ACCEPTED',
+      'IN_PROGRESS',
+      'AWAITING_PICKUP',
+    ];
+
+    if (!editableStatuses.includes(order.status)) {
+      throw orderValidationError(
+        'Завершённые и отменённые заказы нельзя редактировать'
+      );
+    }
+
+    // 3. Проверяем состав заказа
+
+    if (!Array.isArray(items) || items.length === 0) {
+      throw orderValidationError(
+        'Заказ должен содержать хотя бы один товар'
+      );
+    }
+
+    // 4. Получаем первоначальные данные товаров
+
+    const existingItemsResult = await client.query(
+      `
+      SELECT *
+      FROM order_items
+      WHERE order_id = $1
+      `,
+      [id]
+    );
+
+    const existingItems = new Map(
+      existingItemsResult.rows.map((item) => [
+        item.id,
+        item,
+      ])
+    );
+
+    const usedItemIds = new Set();
+    const preparedItems = [];
+
+    // 5. Подготавливаем обновлённый состав
+
+    for (const item of items) {
+      const quantity = Number(item.quantity);
+
+      if (
+        !Number.isFinite(quantity) ||
+        quantity <= 0
+      ) {
+        throw orderValidationError(
+          'Количество товара должно быть больше нуля'
+        );
+      }
+
+      let product;
+
+      if (item.id) {
+        // Существующий товар:
+        // сохраняем первоначальную цену и размер порции
+
+        product = existingItems.get(item.id);
+
+        if (!product || usedItemIds.has(item.id)) {
+          throw orderValidationError(
+            'Некорректный товар заказа'
+          );
+        }
+
+        usedItemIds.add(item.id);
+
+      } else {
+        // Новый товар:
+        // получаем актуальные данные из каталога
+
+        const productResult = await client.query(
+          `
+          SELECT
+            id AS product_id,
+            name,
+            price,
+            unit,
+            pieces_per_portion
+          FROM products
+          WHERE id = $1
+            AND user_id = $2
+            AND is_active = true
+          `,
+          [
+            item.product_id || null,
+            req.user.id,
+          ]
+        );
+
+        if (productResult.rows.length === 0) {
+          throw orderValidationError(
+            'Один из выбранных товаров недоступен'
+          );
+        }
+
+        product = productResult.rows[0];
+      }
+
+      const piecesPerPortion =
+        product.unit === 'piece'
+          ? 1
+          : Number(product.pieces_per_portion);
+
+      const price = Number(product.price);
+
+      if (
+        !Number.isInteger(piecesPerPortion) ||
+        piecesPerPortion <= 0 ||
+        !Number.isFinite(price) ||
+        price < 0
+      ) {
+        throw orderValidationError(
+          `Некорректные данные товара «${product.name}»`
+        );
+      }
+
+      preparedItems.push({
+        id: item.id || null,
+        product_id: product.product_id,
+        name: product.name,
+        quantity,
+        price,
+        unit: product.unit,
+        pieces_per_portion: piecesPerPortion,
+      });
+    }
+
+    // 6. Пересчитываем стоимость заказа
+
+    const subtotal = Number(
+      preparedItems.reduce(
+        (sum, item) =>
+          sum + item.price * item.quantity,
+        0
+      ).toFixed(2)
+    );
+
+    const discountType = discount_type ?? null;
+
+    const discountValue =
+      discountType === null
+        ? 0
+        : Number(discount_value);
+
+    if (
+      ![null, 'PERCENT', 'FIXED'].includes(discountType)
+    ) {
+      throw orderValidationError(
+        'Недопустимый тип скидки'
+      );
+    }
+
+    if (
+      !Number.isFinite(discountValue) ||
+      discountValue < 0
+    ) {
+      throw orderValidationError(
+        'Некорректное значение скидки'
+      );
+    }
+
+    let total = subtotal;
+
+    if (discountType === 'PERCENT') {
+      if (discountValue > 100) {
+        throw orderValidationError(
+          'Скидка не может превышать 100%'
+        );
+      }
+
+      total =
+        subtotal -
+        (subtotal * discountValue) / 100;
+    }
+
+    if (discountType === 'FIXED') {
+      if (discountValue > subtotal) {
+        throw orderValidationError(
+          'Скидка не может превышать стоимость заказа'
+        );
+      }
+
+      total = subtotal - discountValue;
+    }
+
+    total = Number(
+      Math.max(total, 0).toFixed(2)
+    );
+
+    // 7. Проверяем существующие оплаты
+
+    const paymentsResult = await client.query(
+      `
+      SELECT COALESCE(SUM(amount), 0) AS paid_amount
+      FROM payments
+      WHERE order_id = $1
+      `,
+      [id]
+    );
+
+    const paidAmount = Number(
+      paymentsResult.rows[0].paid_amount
+    );
+
+    if (total < paidAmount) {
+      throw orderValidationError(
+        `Стоимость заказа не может быть меньше уже оплаченной суммы (${paidAmount} ₸)`
+      );
+    }
+
+    // 8. Проверяем способ получения и адрес
+
+    const {
+      deliveryType,
+      deliveryAddress,
+    } = await resolveOrderDelivery(
+      client,
+      req.user.id,
+      req.body
+    );
+
+    // 9. Обновляем основную информацию заказа
+
+    const updatedOrderResult = await client.query(
+      `
+      UPDATE orders
+      SET
+        client_id = $1,
+        subtotal = $2,
+        discount_type = $3,
+        discount_value = $4,
+        total = $5,
+        order_date = $6,
+        order_time = $7,
+        delivery_type = $8,
+        address = $9,
+        updated_at = NOW()
+      WHERE id = $10
+        AND user_id = $11
+      RETURNING *
+      `,
+      [
+        client_id || null,
+        subtotal,
+        discountType,
+        discountType ? discountValue : null,
+        total,
+        order_date || null,
+        order_time || null,
+        deliveryType,
+        deliveryAddress,
+        id,
+        req.user.id,
+      ]
+    );
+
+    // 10. Удаляем только исключённые товары
+
+    await client.query(
+      `
+      DELETE FROM order_items
+      WHERE order_id = $1
+        AND NOT (id = ANY($2::uuid[]))
+      `,
+      [
+        id,
+        [...usedItemIds],
+      ]
+    );
+
+    // 11. Обновляем существующие и добавляем новые товары
+
+    for (const item of preparedItems) {
+      if (item.id) {
+        await client.query(
+          `
+          UPDATE order_items
+          SET quantity = $1
+          WHERE id = $2
+            AND order_id = $3
+          `,
+          [
+            item.quantity,
+            item.id,
+            id,
+          ]
+        );
+
+      } else {
+        await client.query(
+          `
+          INSERT INTO order_items (
+            order_id,
+            product_id,
+            name,
+            quantity,
+            price,
+            unit,
+            pieces_per_portion
+          )
+          VALUES (
+            $1, $2, $3, $4, $5, $6, $7
+          )
+          `,
+          [
+            id,
+            item.product_id,
+            item.name,
+            item.quantity,
+            item.price,
+            item.unit,
+            item.pieces_per_portion,
+          ]
+        );
+      }
+    }
+
+    // 12. Получаем обновлённый состав заказа
+
+    const updatedItemsResult = await client.query(
+      `
+      SELECT *
+      FROM order_items
+      WHERE order_id = $1
+      `,
+      [id]
+    );
+
+    await client.query('COMMIT');
+
+    res.json({
+      ...updatedOrderResult.rows[0],
+      items: updatedItemsResult.rows,
+    });
+
+  } catch (error) {
+    if (client) {
+      await client.query('ROLLBACK');
+    }
+
+    if (error.status === 400) {
+      return res.status(400).json({
+        message: error.message,
+      });
+    }
+
+    console.error('Failed to update order:', error);
+
+    res.status(500).json({
+      message: 'Не удалось изменить заказ',
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+});
+
 app.patch('/orders/:id/status', authMiddleware, async (req, res) => {
 const { status } = req.body;
 const { id } = req.params;
