@@ -17,6 +17,7 @@ export type CreateOrderItemData = {
 
 
 export type CreateOrderData = Partial<OrderDeliveryData> & {
+  status?: "DRAFT" | "ACCEPTED";
   client_id?: string | null;
   discount_type?: 'PERCENT' | 'FIXED' | null;
   discount_value?: number | null;
@@ -39,12 +40,14 @@ export async function getOrders(
 
 export async function createOrder(
   token: string,
-  order: CreateOrderData
+  order: CreateOrderData,
+  idempotencyKey?: string
 ): Promise<Order> {
   return apiFetch(
     '/orders',
     {
       method: 'POST',
+      idempotencyKey,
       body: JSON.stringify(order),
     },
     token
@@ -57,7 +60,7 @@ export async function createOrder(
 export async function updateOrder(
   token: string,
   orderId: string,
-  data: UpdateOrderData
+  data: UpdateOrderData & { confirm_refund?: boolean; refund_account_id?: string; refund_amount?: number }
 ): Promise<Order> {
   return apiFetch(
     `/orders/${orderId}`,
@@ -75,13 +78,14 @@ export async function updateOrder(
 export async function updateOrderStatus(
   token: string,
   orderId: string,
-  status: string
+  status: string,
+  confirmation: { confirm_unfinished_tasks?: boolean; complete_unfinished_tasks?: boolean } = {}
 ): Promise<Order> {
   return apiFetch(
     `/orders/${orderId}/status`,
     {
       method: 'PATCH',
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ status, ...confirmation }),
     },
     token
   );
@@ -106,13 +110,19 @@ export async function getTasksForOrder(
 
 export async function repeatOrder(
   token: string,
-  orderId: string
+  orderId: string,
+  idempotencyKey?: string
 ): Promise<Order> {
   return apiFetch(
     `/orders/${orderId}/repeat`,
     {
       method: 'POST',
+      idempotencyKey,
     },
     token
   );
 }
+export const restoreOrder = (token: string, id: string, confirm = false): Promise<Order> => apiFetch(`/orders/${id}/restore`, { method: 'PATCH', body: JSON.stringify({ confirm }) }, token);
+export type CancelOrderData = { confirm?: boolean; refund_type?: 'FULL' | 'PARTIAL' | 'NONE'; refund_amount?: number; refund_account_id?: string; expected_net_paid_amount?: number; expected_updated_at?: string };
+export const cancelOrder = (token: string, id: string, data: CancelOrderData = {}) => apiFetch(`/orders/${id}/cancel`, { method: 'PATCH', body: JSON.stringify(data) }, token);
+export const deleteOrder = (token: string, id: string, data: { confirm?: boolean; expected_updated_at?: string; expected_task_ids?: string[] } = {}) => apiFetch(`/orders/${id}`, { method: 'DELETE', body: JSON.stringify(data) }, token);

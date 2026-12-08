@@ -8,6 +8,8 @@ export type CreateTaskData = {
 };
 
 export type UpdateTaskData = {
+  order_ids?: string[];
+  confirm_shared_task_change?: boolean;
   title?: string;
   deadline?: string | null;
 };
@@ -27,12 +29,14 @@ export async function getTasks(token: string): Promise<Task[]> {
 
 export async function createTask(
   token: string,
-  task: CreateTaskData
+  task: CreateTaskData,
+  idempotencyKey?: string
 ): Promise<Task> {
   const newTask = await apiFetch(
     '/tasks',
     {
       method: 'POST',
+      idempotencyKey,
       body: JSON.stringify(task),
     },
     token
@@ -61,13 +65,14 @@ export async function updateTask(
 export async function updateTaskStatus(
   token: string,
   taskId: string,
-  status: TaskStatus
+  status: TaskStatus,
+  confirmation: TaskConfirmation = {}
 ): Promise<Task> {
   const updatedTask = await apiFetch(
     `/tasks/${taskId}/status`,
     {
       method: 'PATCH',
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ status, ...confirmation }),
     },
     token
   );
@@ -77,12 +82,14 @@ export async function updateTaskStatus(
 
 export async function deleteTask(
   token: string,
-  taskId: string
+  taskId: string,
+  confirmation: TaskConfirmation = {}
 ): Promise<void> {
   return apiFetch(
     `/tasks/${taskId}`,
     {
       method: 'DELETE',
+      body: JSON.stringify(confirmation),
     },
     token
   );
@@ -100,3 +107,4 @@ export async function getTask(
 
   return normalizeTask(task);
 }
+export type TaskConfirmation = { confirm?: boolean; expected_updated_at?: string; expected_order_ids?: string[] };

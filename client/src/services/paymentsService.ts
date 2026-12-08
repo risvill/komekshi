@@ -15,6 +15,7 @@ export type CreatePaymentData = {
   account_id: string;
   amount: number;
   payment_date?: string;
+  note?: string | null;
 };
 
 export async function getPaymentsForOrder(
@@ -31,14 +32,22 @@ export async function getPaymentsForOrder(
 export async function createPayment(
   token: string,
   orderId: string,
-  payment: CreatePaymentData
+  payment: CreatePaymentData,
+  idempotencyKey?: string
 ): Promise<Payment> {
   return apiFetch(
     `/orders/${orderId}/payments`,
     {
       method: 'POST',
+      idempotencyKey,
       body: JSON.stringify(payment),
     },
     token
   );
 }
+export const updatePayment = (token: string, id: string, data: Partial<CreatePaymentData> & { reason: string }, idempotencyKey?: string): Promise<Payment> => apiFetch(`/payments/${id}`, { method: 'PATCH', body: JSON.stringify(data), idempotencyKey }, token);
+export const deletePayment = (token: string, id: string, data: { reason: string; confirm: boolean }, idempotencyKey?: string) => apiFetch(`/payments/${id}`, { method: 'DELETE', body: JSON.stringify(data), idempotencyKey }, token);
+export const getPaymentHistory = (token: string, orderId: string) => apiFetch(`/orders/${orderId}/payment-history`, {}, token);
+export const getRefundsForOrder = (token: string, orderId: string) => apiFetch(`/orders/${orderId}/refunds`, {}, token);
+export type CreateRefundData = { account_id: string; amount: number; reason: string; operation_date?: string; confirm: boolean };
+export const createRefund = (token: string, orderId: string, data: CreateRefundData, idempotencyKey?: string) => apiFetch(`/orders/${orderId}/refunds`, { method: 'POST', body: JSON.stringify(data), idempotencyKey }, token);

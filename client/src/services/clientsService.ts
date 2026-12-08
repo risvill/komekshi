@@ -9,9 +9,10 @@ import type {
 import type { DeliveryType } from '@/types/order';
 
 
-type CreateClientData = {
+export type CreateClientData = {
   name: string;
   phone?: string;
+  allow_duplicate?: boolean;
   email?: string;
   address?: string;
   notes?: string;
@@ -52,9 +53,11 @@ export type ClientDetails = {
 // Получение всех клиентов
 
 export async function getClients(
-  token: string
+  token: string,
+  filters: { archived?: boolean; search?: string } = {}
 ): Promise<Client[]> {
-  return apiFetch('/clients', {}, token);
+  const query = new URLSearchParams({ archived: String(filters.archived ?? false), search: filters.search ?? "" });
+  return apiFetch(`/clients?${query}`, {}, token);
 }
 
 
@@ -97,6 +100,7 @@ export async function updateClient(
   client: {
     name: string;
     phone?: string;
+    allow_duplicate?: boolean;
   }
 ): Promise<Client> {
   return apiFetch(
@@ -176,3 +180,10 @@ export async function deleteClientAddress(
     token
   );
 }
+export const archiveClient = (token: string, id: string): Promise<Client> => apiFetch(`/clients/${id}/archive`, { method: 'PATCH', body: '{}' }, token);
+export const restoreClient = (token: string, id: string): Promise<Client> => apiFetch(`/clients/${id}/restore`, { method: 'PATCH', body: '{}' }, token);
+export async function deleteClient(token: string, id: string, confirm: boolean) {
+  if (!confirm) throw new Error('Подтвердите удаление клиента');
+  await apiFetch(`/clients/${id}`, { method: 'DELETE' }, token);
+}
+export const mergeClients = (token: string, primary_client_id: string, secondary_client_id: string, confirm = false) => apiFetch('/clients/merge', { method: 'POST', body: JSON.stringify({ primary_client_id, secondary_client_id, confirm }) }, token);
