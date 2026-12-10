@@ -23,6 +23,7 @@ import {
   Alert,
   Keyboard,
   LayoutAnimation,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -42,6 +43,9 @@ import { Product } from '@/types/product';
 import { getOrders, updateOrder } from '@/services/ordersService';
 import { getPaymentsForOrder } from '@/services/paymentsService';
 import { useNavigation } from 'expo-router';
+import { usePreventRemove } from '@react-navigation/native';
+import { ApiError } from '@/services/api';
+import { getAccounts, type Account } from '@/services/accountsService';
 
 type EditItem = { key: string; id?: string; product_id: string | null; name: string; quantity: number; price: number; unit: 'piece' | 'portion' };
 import type { DeliveryType, Order } from '@/types/order';
@@ -172,7 +176,17 @@ export default function EditOrder() {
   const [original, setOriginal] = useState<Order | null>(null);
   const [paidAmount, setPaidAmount] = useState(0);
   const initialized = useRef(false);
-  const allowLeave = useRef(false);
+  const lock = useRef(false);
+  const exitLock = useRef(false);
+  const [saved, setSaved] = useState(false);
+  const [savedWarning, setSavedWarning] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState('');
+  const [refund, setRefund] = useState<{ amount: number; paid: number; total: number } | null>(null);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [refundAccount, setRefundAccount] = useState('');
+  const [accountsExpanded, setAccountsExpanded] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [reload, setReload] = useState(0);
   const editable = !!original && ['DRAFT', 'ACCEPTED', 'IN_PROGRESS', 'AWAITING_PICKUP'].includes(original.status);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -277,9 +291,12 @@ export default function EditOrder() {
         if (!active) return;
         setClients(clientsData);
         setProducts(productsData);
-        setPaidAmount(payments.reduce((sum, p) => sum + Number(p.amount), 0));
+
         const found = orders.find(o => o.id === id);
         if (!found) { setOriginal(null); return; }
+        const finance = found as Order & { paid_amount?: number | string; refunded_amount?: number | string };
+        setPaidAmount(Number(finance.paid_amount ?? Math.max(0, payments.reduce((sum, p) => sum + Number(p.amount), 0) - Number(finance.refunded_amount ?? 0))));
+        setLoadError('');
         if (!initialized.current) {
           setOriginal(found);
           setSelectedClientId(found.client_id);
@@ -309,12 +326,12 @@ export default function EditOrder() {
           }
         }
       } catch (error) {
-        if (active) Alert.alert('Ошибка', 'Не удалось загрузить данные заказа');
+        if (active) setLoadError('Не удалось загрузить данные заказа');
       } finally { if (active) setLoading(false); }
     };
     load();
     return () => { active = false; };
-  }, [token, id]));
+  }, [token, id, reload]));
 
   const selectedClient = clients.find(
     (client) => client.id === selectedClientId
@@ -344,56 +361,61 @@ export default function EditOrder() {
     );
   };
 
-  const orderTotal = items.reduce(
-    (sum, item) => sum + item.price * item.quantity,
-    0
-  );
-
-  const discountAmount =
-    discountType === 'PERCENT'
-      ? orderTotal * (Number(discountValue) / 100)
-      : discountType === 'FIXED'
-        ? Number(discountValue)
-        : 0;
-
-  const finalTotal = Math.max(
-    0,
-    orderTotal - discountAmount
-  );
+  const orderTotal = Number(items.reduce((sum, item) => sum + item.price * item.quantity, 0).toFixed(2));
+  const discountText = discountValue.trim().replace(',', '.');
+  const discount = Number(discountText);
+  const discountError = !discountType ? '' :
+    !/^\d+(\.\d{1,2})?$/.test(discountText) || !Number.isFinite(discount) ? 'Введите корректную скидку' :
+    discountType === 'PERCENT' && discount > 100 ? 'Скидка не может превышать 100%' :
+    discountType === 'FIXED' && discount > orderTotal ? 'Скидка превышает стоимость заказа' : '';
+  const discountAmount = Number((discountError ? 0 : discountType === 'PERCENT' ? orderTotal * discount / 100 : discountType === 'FIXED' ? discount : 0).toFixed(2));
+  const finalTotal = Number((orderTotal - discountAmount).toFixed(2));
 
   const changed = !!original && (
     selectedClientId !== original.client_id ||
     orderDate !== (original.order_date?.slice(0, 10) ?? '') ||
     orderTime !== (original.order_time?.slice(0, 5) ?? '') ||
     discountType !== original.discount_type ||
-    (discountType !== null && Number(discountValue) !== Number(original.discount_value)) ||
+    (discountType !== null && discount !== Number(original.discount_value)) ||
     deliveryType !== (original.delivery_type ?? null) ||
     (deliveryType === 'DELIVERY' && ((deliveryAddress?.address ?? null) !== original.address || !!deliveryAddress?.address_id || !!deliveryAddress?.save_address)) ||
     items.length !== original.items.length ||
     items.some(item => !original.items.some(old => old.id === item.id && Number(old.quantity) === item.quantity))
   );
 
-  useEffect(() => navigation.addListener('beforeRemove', (event) => {
-    if (!changed || allowLeave.current) return;
-    event.preventDefault();
+  usePreventRemove(!saved && (changed || creating), ({ data }) => {
+    if (lock.current || exitLock.current) return;
+    exitLock.current = true;
     Alert.alert('Несохранённые изменения', 'Выйти без сохранения?', [
-      { text: 'Остаться', style: 'cancel' },
-      { text: 'Выйти', style: 'destructive', onPress: () => { allowLeave.current = true; navigation.dispatch(event.data.action); } },
-    ]);
-  }), [navigation, changed]);
+      { text: 'Остаться', style: 'cancel', onPress: () => { exitLock.current = false; } },
+      { text: 'Выйти', style: 'destructive', onPress: () => { exitLock.current = false; navigation.dispatch(data.action); } },
+    ], { cancelable: false });
+  });
 
-  const handleCreateOrder = async () => {
-    if (!token || !id || !editable || !changed || creating) return;
-    if (!items.length) { Alert.alert('Ошибка', 'Добавьте хотя бы один товар'); return; }
-    const discount = Number(discountValue);
-    if (discountType && (!Number.isFinite(discount) || discount < 0 || (discountType === 'PERCENT' ? discount > 100 : discount > orderTotal))) {
-      Alert.alert('Ошибка', 'Укажите корректную скидку'); return;
+  useEffect(() => {
+    if (!saved) return;
+    if (savedWarning) Alert.alert('Заказ перенесён', savedWarning, [{text:'Понятно',onPress:()=>router.back()}], {cancelable:false});
+    else router.back();
+  }, [saved, savedWarning]);
+
+  const handleCreateOrder = async (confirmed = false) => {
+    if (!token || !id || !editable || !changed || lock.current || saved || loadError) return;
+    setSubmitError('');
+    if (original?.status !== 'DRAFT') {
+      if (!selectedClient) { setSubmitError('Выберите клиента'); return; }
+      if (!orderDate) { setSubmitError('Укажите дату заказа'); return; }
+      if (!items.length) { setSubmitError('Добавьте хотя бы один товар'); return; }
+      if (deliveryType === 'DELIVERY' && !deliveryAddress?.address.trim()) { setSubmitError('Укажите адрес доставки'); return; }
     }
-    if (deliveryType === 'DELIVERY' && !deliveryAddress?.address.trim()) { Alert.alert('Ошибка', 'Укажите адрес доставки'); return; }
-    if (Math.round(finalTotal * 100) < Math.round(paidAmount * 100)) { Alert.alert('Ошибка', 'Стоимость заказа не может быть ниже оплаченной суммы'); return; }
+    if (discountError) { setSubmitError(discountError); return; }
+    if (confirmed && (!refund || !accounts.some(a => a.id === refundAccount && a.is_active && Number(a.balance) >= refund.amount))) {
+      setSubmitError('Выберите счёт с достаточным балансом'); return;
+    }
+    lock.current = true;
+    setCreating(true);
+    Keyboard.dismiss();
     try {
-      setCreating(true);
-      await updateOrder(token, id, {
+      const result = await updateOrder(token, id, {
         client_id: selectedClientId ?? null,
         delivery_type: deliveryType,
         address: deliveryType === 'DELIVERY' ? deliveryAddress?.address ?? null : null,
@@ -405,12 +427,24 @@ export default function EditOrder() {
         discount_type: discountType,
         discount_value: discountType ? discount : null,
         items: items.map(item => ({ id: item.id, product_id: item.product_id, quantity: item.quantity })),
+        ...(confirmed && refund ? { confirm_refund: true, refund_account_id: refundAccount, refund_amount: refund.amount } : {}),
       });
-      allowLeave.current = true;
-      router.back();
+      setRefund(null);
+      setSaved(true);
+      const warning = (result as Order & { schedule_warning?: { message: string } }).schedule_warning;
+      setSavedWarning(warning?.message ?? null);
     } catch (error) {
-      Alert.alert('Ошибка', error instanceof Error ? error.message : 'Не удалось сохранить заказ');
-    } finally { setCreating(false); }
+      if (error instanceof ApiError && error.code === 'ORDER_REFUND_REQUIRED') {
+        const d = error.data as { required_refund: number; net_paid_amount: number; new_total: number };
+        setRefund({ amount: Number(d.required_refund), paid: Number(d.net_paid_amount), total: Number(d.new_total) });
+        setAccounts([]); setRefundAccount(''); setAccountsExpanded(false);
+        try { const list = (await getAccounts(token)).filter(a => a.is_active); setAccounts(list); setRefundAccount(list.find(a => Number(a.balance) >= Number(d.required_refund))?.id ?? ''); }
+        catch { setSubmitError('Не удалось загрузить счета. Закройте окно и повторите сохранение.'); }
+      } else {
+        if (error instanceof ApiError && error.code === 'ORDER_REFUND_CHANGED') setRefund(null);
+        setSubmitError(error instanceof Error ? error.message : 'Не удалось сохранить заказ');
+      }
+    } finally { lock.current = false; setCreating(false); }
   };
 
   if (loading) {
@@ -421,6 +455,7 @@ export default function EditOrder() {
     );
   }
 
+  if (loadError) return <View style={styles.center}><Text>{loadError}</Text><Pressable onPress={() => { setLoading(true); setReload(n => n + 1); }}><Text style={{padding: 20}}>Повторить</Text></Pressable><Pressable onPress={() => router.back()}><Text>Назад</Text></Pressable></View>;
   if (!original || !editable) return (
     <View style={styles.center}>
       <Text>{original ? 'Этот заказ нельзя редактировать' : 'Заказ не найден'}</Text>
@@ -469,7 +504,7 @@ export default function EditOrder() {
           <View style={styles.headerSpacer} />
         </View>
 
-        <View style={styles.form}>
+        <View style={styles.form} pointerEvents={creating || saved || refund ? "none" : "auto"}>
           <Text style={styles.sectionLabel}>ЗАКАЗ №{original.id.slice(0, 8).toUpperCase()} · {({ DRAFT: 'Черновик', ACCEPTED: 'Принят', IN_PROGRESS: 'В работе', AWAITING_PICKUP: 'Ожидает выдачи' } as Record<string, string>)[original.status]}</Text>
           {/* КЛИЕНТ */}
 
@@ -940,6 +975,9 @@ export default function EditOrder() {
             <View style={styles.totalRow}><Text style={styles.totalLabel}>Оплачено</Text><Text style={styles.totalValue}>{paidAmount} ₸</Text></View>
             <View style={styles.totalRow}><Text style={styles.totalLabel}>Осталось оплатить</Text><Text style={styles.totalValue}>{Math.max(0, Math.round((finalTotal - paidAmount) * 100) / 100)} ₸</Text></View>
           </View>
+          {discountError ? <Text style={styles.errorText}>{discountError}</Text> : null}
+          {submitError && !refund ? <Text style={styles.errorText}>{submitError}</Text> : null}
+          {paidAmount > finalTotal && !discountError ? <Text style={styles.errorText}>К возврату: {Number((paidAmount - finalTotal).toFixed(2))} ₸</Text> : null}
           {/* СОХРАНИТЬ */}
 
           <Pressable
@@ -947,7 +985,7 @@ export default function EditOrder() {
               styles.createButton,
               (creating || !changed) && styles.createButtonDisabled,
             ]}
-            onPress={handleCreateOrder}
+            onPress={() => handleCreateOrder()}
             disabled={creating || !changed}
           >
             <Text style={styles.createButtonText}>
@@ -958,11 +996,41 @@ export default function EditOrder() {
           </Pressable>
         </View>
       </ScrollView>
+      <Modal visible={refund !== null} transparent animationType="slide" onRequestClose={() => { if (!lock.current) { setRefund(null); setSubmitError(''); } }}>
+        <View style={styles.refundOverlay}>
+          <ScrollView style={styles.refundSheet} contentContainerStyle={{padding:24,paddingBottom:40}} bounces={false}>
+            <View style={styles.handle}/>
+            <Text style={styles.refundTitle}>Возврат оплаты</Text>
+            <Text style={styles.refundCaption}>К возврату клиенту</Text>
+            <Text style={styles.refundAmount}>{refund?.amount ?? 0} ₸</Text>
+            <View style={styles.totalCard}>
+              <View style={styles.totalRow}><Text style={styles.totalLabel}>Оплачено</Text><Text>{refund?.paid} ₸</Text></View>
+              <View style={styles.totalRow}><Text style={styles.totalLabel}>Новая стоимость</Text><Text>{refund?.total} ₸</Text></View>
+            </View>
+            <Text style={[styles.sectionLabel,{marginTop:20}]}>СО СЧЁТА</Text>
+            <Pressable disabled={creating} style={styles.selector} onPress={() => setAccountsExpanded(v => !v)}>
+              <View><Text style={styles.selectorText}>{accounts.find(a => a.id === refundAccount)?.name ?? 'Выберите счёт'}</Text>{refundAccount ? <Text style={styles.selectorSubtext}>Баланс: {accounts.find(a => a.id === refundAccount)?.balance} ₸</Text> : null}</View><Text>⌄</Text>
+            </Pressable>
+            {accountsExpanded && accounts.map(a => <Pressable key={a.id} disabled={creating || Number(a.balance) < (refund?.amount ?? 0)} style={[styles.selector,{marginTop:6,opacity:Number(a.balance)<(refund?.amount??0)?0.4:1}]} onPress={() => {setRefundAccount(a.id);setAccountsExpanded(false);setSubmitError('');}}><Text>{a.name}</Text><Text>{a.balance} ₸</Text></Pressable>)}
+            {!accounts.some(a => Number(a.balance) >= (refund?.amount ?? 0)) && !creating ? <Text style={styles.errorText}>Нет счёта с достаточным балансом</Text> : null}
+            {submitError ? <Text style={styles.errorText}>{submitError}</Text> : null}
+            <Pressable disabled={creating || !refundAccount} style={[styles.createButton,(creating || !refundAccount)&&styles.createButtonDisabled]} onPress={() => handleCreateOrder(true)}><Text style={styles.createButtonText}>{creating ? 'Сохраняем...' : 'Вернуть и сохранить'}</Text></Pressable>
+            <Pressable disabled={creating} onPress={() => {setRefund(null);setSubmitError('');}}><Text style={{textAlign:'center',color:'#777777',paddingTop:18}}>Назад</Text></Pressable>
+          </ScrollView>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
+  errorText: {color:'#B83A3A',fontSize:13,marginTop:10},
+  refundOverlay: {flex:1,justifyContent:'flex-end',backgroundColor:'rgba(0,0,0,0.35)'},
+  refundSheet: {backgroundColor:'#FFFFFF',borderTopLeftRadius:24,borderTopRightRadius:24,maxHeight:'90%',flexGrow:0},
+  handle: {width:34,height:4,borderRadius:2,backgroundColor:'#DDDDDD',alignSelf:'center',marginBottom:18},
+  refundTitle: {fontSize:22,fontWeight:'700',textAlign:'center',color:'#111111',marginBottom:18},
+  refundCaption: {fontSize:13,color:'#777777',textAlign:'center'},
+  refundAmount: {fontSize:32,fontWeight:'700',color:'#B83A3A',textAlign:'center',marginTop:6},
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',

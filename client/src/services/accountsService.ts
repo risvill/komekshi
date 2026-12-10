@@ -84,4 +84,67 @@ export type AccountOperationData = { amount: number; operation_date?: string; re
 export const transferAccounts = (token: string, data: AccountOperationData & { from_account_id: string; to_account_id: string }, idempotencyKey?: string) => apiFetch('/accounts/transfer', { method: 'POST', body: JSON.stringify(data), idempotencyKey }, token);
 export const setInitialBalance = (token: string, id: string, data: AccountOperationData, idempotencyKey?: string) => apiFetch(`/accounts/${id}/initial-balance`, { method: 'POST', body: JSON.stringify(data), idempotencyKey }, token);
 export const adjustAccountBalance = (token: string, id: string, data: AccountOperationData & { direction: 'INCREASE' | 'DECREASE'; reason: string }, idempotencyKey?: string) => apiFetch(`/accounts/${id}/adjustments`, { method: 'POST', body: JSON.stringify(data), idempotencyKey }, token);
-export const getAccountTransactions = (token: string, id: string) => apiFetch(`/accounts/${id}/transactions`, {}, token);
+export type AccountTransaction = {
+  id: string;
+  type: string;
+  amount: number | string;
+  account_id: string;
+  related_account_id: string | null;
+  order_id: string | null;
+  operation_date: string;
+  created_at: string;
+  reason: string | null;
+  client_name: string | null;
+  related_account_name: string | null;
+};
+
+export type AccountHistoryDirection = 'all' | 'in' | 'out';
+
+export type AccountHistoryParams = {
+  start_date?: string;
+  end_date?: string;
+  direction?: AccountHistoryDirection;
+  limit?: number;
+  cursor?: string | null;
+};
+
+export type AccountHistoryResponse = {
+  account: Account;
+  balance: number | string;
+  start_date: string;
+  end_date: string;
+  incoming: number | string;
+  outgoing: number | string;
+  has_more: boolean;
+  next_cursor: string | null;
+  transactions: AccountTransaction[];
+};
+
+export async function getAccountTransactions(
+  token: string,
+  id: string,
+  params: AccountHistoryParams = {}
+): Promise<AccountHistoryResponse> {
+  const query = new URLSearchParams();
+
+  if (params.start_date) {
+    query.set('start_date', params.start_date);
+  }
+
+  if (params.end_date) {
+    query.set('end_date', params.end_date);
+  }
+
+  query.set('direction', params.direction ?? 'all');
+  query.set('limit', String(params.limit ?? 30));
+
+  if (params.cursor) {
+    query.set('cursor', params.cursor);
+  }
+
+  return apiFetch(
+    `/accounts/${id}/transactions?${query.toString()}`,
+    {},
+    token
+  );
+}

@@ -1,7 +1,13 @@
+import DateTimePicker from '@react-native-community/datetimepicker';
+import { ApiError } from '@/services/api';
+import { getOrders } from '@/services/ordersService';
+import type { Order } from '@/types/order';
 import {
   ActivityIndicator,
   Alert,
-  Platform,
+  Modal,
+  TextInput,
+  Keyboard,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -9,11 +15,13 @@ import {
   View,
 } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 
 import { useAuth } from '@/context/AuthContext';
 import {
   deleteTask,
+  updateTask,
+  type TaskConfirmation,
   getTask,
   updateTaskStatus,
 } from '@/services/tasksService';
@@ -163,7 +171,7 @@ export default function TaskDetails() {
   useEffect(() => {
     const loadTask = async () => {
       if (!token || !id) {
-        return;
+        setLoading(false); return;
       }
 
       try {
@@ -191,131 +199,59 @@ export default function TaskDetails() {
     loadTask();
   }, [token, id]);
 
-  const handleStatusChange = async (
-    status: TaskStatus
-  ) => {
-    if (
-      !token ||
-      !task ||
-      updatingStatus
-    ) {
-      return;
-    }
-
+  const lock = useRef(false);
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState('');
+  const [deadline, setDeadline] = useState<Date | null>(null);
+  const [ids, setIds] = useState<string[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [errorText, setErrorText] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [picker, setPicker] = useState<'date' | 'time' | null>(null);
+  const [draft, setDraft] = useState(new Date());
+  const [decision, setDecision] = useState<{kind: 'delete' | 'status' | 'edit'; status?: TaskStatus; confirmation?: TaskConfirmation; count: number} | null>(null);
+  const dirty = !!task && (title.trim() !== task.title || (deadline?.toISOString() ?? null) !== (task.deadline ? new Date(task.deadline).toISOString() : null) || [...ids].sort().join(',') !== task.orders.map(o => o.id).sort().join(','));
+  const openEdit = async () => {
+    if (!task || !token || lock.current) return;
+    lock.current = true;
+    setSaving(true);
     try {
-      setUpdatingStatus(true);
-
-      const updatedTask =
-        await updateTaskStatus(
-          token,
-          task.id,
-          status
-        );
-
-      setTask({
-        ...task,
-        ...updatedTask,
-        orders:
-          updatedTask.orders?.length > 0
-            ? updatedTask.orders
-            : task.orders,
-      });
-    } catch (error) {
-      console.error(
-        'Failed to update task status:',
-        error
-      );
-
-      Alert.alert(
-        'Ошибка',
-        'Не удалось изменить статус задачи'
-      );
-    } finally {
-      setUpdatingStatus(false);
-    }
+      const data = await getOrders(token);
+      setOrders(data.filter(o => ['ACCEPTED','IN_PROGRESS','AWAITING_PICKUP'].includes(o.status)));
+      setTitle(task.title); setDeadline(task.deadline ? new Date(task.deadline) : null);
+      setIds(task.orders.map(o => o.id)); setErrorText(''); setPicker(null); setEditing(true);
+    } catch (e) { Alert.alert('Ошибка', e instanceof Error ? e.message : 'Не удалось загрузить заказы'); }
+    finally { lock.current = false; setSaving(false); }
   };
-
-  const confirmTaskDelete =
-    async () => {
-      if (
-        !token ||
-        !task ||
-        deleting
-      ) {
-        return;
-      }
-
-      try {
-        setDeleting(true);
-
-        await deleteTask(
-          token,
-          task.id
-        );
-
-        router.replace('/tasks');
-      } catch (error) {
-        console.error(
-          'Failed to delete task:',
-          error
-        );
-
-        if (Platform.OS === 'web') {
-          globalThis.alert(
-            'Не удалось удалить задачу'
-          );
-        } else {
-          Alert.alert(
-            'Ошибка',
-            'Не удалось удалить задачу'
-          );
-        }
-      } finally {
-        setDeleting(false);
-      }
-    };
-
-  const handleDelete = () => {
-    if (
-      !token ||
-      !task ||
-      deleting
-    ) {
-      return;
-    }
-
-    const message =
-      'Задача будет удалена без возможности восстановления.';
-
-    if (Platform.OS === 'web') {
-      if (
-        globalThis.confirm(
-          `Удалить задачу?\n${message}`
-        )
-      ) {
-        void confirmTaskDelete();
-      }
-
-      return;
-    }
-
-    Alert.alert(
-      'Удалить задачу?',
-      message,
-      [
-        {
-          text: 'Отмена',
-          style: 'cancel',
-        },
-        {
-          text: 'Удалить',
-          style: 'destructive',
-          onPress: () =>
-            void confirmTaskDelete(),
-        },
-      ]
-    );
+  const closeEdit = () => {
+    if (lock.current) return;
+    if (decision) { setDecision(null); return; }
+    Keyboard.dismiss();
+    if (dirty) Alert.alert('Несохранённые изменения','Выйти без сохранения?', [{text:'Остаться',style:'cancel'},{text:'Выйти',style:'destructive',onPress:()=>setEditing(false)}]);
+    else setEditing(false);
   };
+  const run = async (kind: 'delete' | 'status' | 'edit', status?: TaskStatus, confirmation?: TaskConfirmation, confirmedEdit = false) => {
+    if (!token || !task || lock.current) return;
+    if (kind === 'edit' && !title.trim()) { setErrorText('Введите название задачи'); return; }
+    lock.current = true; setSaving(true); setErrorText('');
+    setUpdatingStatus(kind === 'status'); setDeleting(kind === 'delete');
+    try {
+      if (kind === 'delete') { await deleteTask(token, task.id, confirmation); setDecision(null); router.back(); }
+      else if (kind === 'status' && status) { setTask(await updateTaskStatus(token, task.id, status, confirmation)); setDecision(null); }
+      else if (kind === 'edit') {
+        setTask(await updateTask(token, task.id, {title:title.trim(), deadline:deadline?.toISOString() ?? null, order_ids:ids, confirm_shared_task_change:confirmedEdit}));
+        setDecision(null); setEditing(false); Keyboard.dismiss();
+      }
+    } catch (e) {
+      if (e instanceof ApiError && ['TASK_DELETE_CONFIRMATION_REQUIRED','TASK_DELETE_CHANGED','TASK_RESTORE_CONFIRMATION_REQUIRED','SHARED_TASK_STATUS_CONFIRMATION_REQUIRED','TASK_STATUS_CHANGED','SHARED_TASK_CHANGE_CONFIRMATION_REQUIRED'].includes(e.code ?? '')) {
+        const d = e.data as {expected_updated_at?:string; expected_order_ids?:string[]; linked_orders_count?:number; current_task?:Task};
+        setDecision({kind,status,confirmation:{confirm:true,expected_updated_at:d.expected_updated_at,expected_order_ids:d.expected_order_ids},count:d.linked_orders_count ?? d.current_task?.orders?.length ?? task.orders.length});
+        Keyboard.dismiss();
+      } else { const message = e instanceof Error ? e.message : 'Не удалось сохранить изменения'; if (editing || decision) setErrorText(message); else Alert.alert('Ошибка',message); }
+    } finally { lock.current=false; setSaving(false); setUpdatingStatus(false); setDeleting(false); }
+  };
+  const handleStatusChange = (status: TaskStatus) => run('status',status);
+  const handleDelete = () => run('delete');
 
   if (loading) {
     return (
@@ -360,6 +296,7 @@ export default function TaskDetails() {
         styles.contentContainer
       }
       showsVerticalScrollIndicator={false}
+      pointerEvents={saving || decision || editing ? "none" : "auto"}
     >
       {/* BACK */}
 
@@ -411,14 +348,14 @@ export default function TaskDetails() {
 
       {/* DEADLINE */}
 
-      {deadlineText && (
+      {(
         <View style={styles.infoCard}>
           <Text style={styles.infoLabel}>
             СРОК
           </Text>
 
-          <Text style={styles.infoValue}>
-            {deadlineText}
+          <Text style={[styles.infoValue, task.status !== 'DONE' && task.deadline && new Date(task.deadline).getTime() < Date.now() ? {color:"#B83A3A"} : null]}>
+            {deadlineText || "Без срока"}
           </Text>
         </View>
       )}
@@ -563,6 +500,7 @@ export default function TaskDetails() {
         )}
       </View>
 
+      <Pressable style={[styles.secondaryButton,{marginBottom:12}]} onPress={openEdit}><Text style={styles.secondaryButtonText}>Редактировать задачу</Text></Pressable>
       {/* DELETE */}
 
       <View style={styles.deleteSection}>
@@ -585,11 +523,42 @@ export default function TaskDetails() {
         </Pressable>
       </View>
     </ScrollView>
+    <Modal visible={editing || !!decision} transparent animationType="slide" onRequestClose={closeEdit}>
+      <View style={styles.overlay}>
+        <View style={styles.sheet}>
+          <ScrollView keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
+            {decision ? <>
+              <Text style={styles.modalTitle}>{decision.kind === 'delete' ? 'Удалить задачу?' : decision.kind === 'edit' ? 'Изменить общую задачу?' : task.status === 'DONE' ? 'Восстановить задачу?' : 'Изменить статус?'}</Text>
+              <Text style={styles.emptyOrdersText}>{decision.count ? `Связанных заказов: ${decision.count}. ` : ''}Заказы и оплаты не изменятся.{decision.kind === 'delete' ? ' Задача будет удалена без восстановления.' : ''}</Text>
+              <Pressable disabled={saving} style={[styles.primaryButton,{marginTop:20,backgroundColor:decision.kind === 'delete' ? '#B83A3A' : '#111111'}]} onPress={()=>run(decision.kind,decision.status,decision.confirmation,true)}><Text style={styles.primaryButtonText}>{saving ? 'Подождите...' : decision.kind === 'delete' ? 'Удалить' : 'Подтвердить'}</Text></Pressable>
+              <Pressable disabled={saving} style={[styles.secondaryButton,{marginTop:8}]} onPress={()=>{setDecision(null);setErrorText('');}}><Text style={styles.secondaryButtonText}>Отмена</Text></Pressable>
+            </> : <>
+              <Text style={styles.modalTitle}>Редактирование задачи</Text>
+              <TextInput style={styles.field} value={title} onChangeText={setTitle} placeholder="Название задачи" editable={!saving}/>
+              <View style={{flexDirection:'row',gap:8,marginVertical:12}}>
+                {(['date','time'] as const).map(mode=><Pressable key={mode} style={[styles.field,{flex:1}]} onPress={()=>{setDraft(deadline || new Date());setPicker(mode);}}><Text>{deadline ? (mode === 'date' ? deadline.toLocaleDateString('ru-RU') : deadline.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})) : mode === 'date' ? 'Дата' : 'Время'}</Text></Pressable>)}
+              </View>
+              {deadline && <Pressable onPress={()=>{setDeadline(null);setPicker(null);}}><Text style={{color:'#B83A3A'}}>Убрать срок</Text></Pressable>}
+              {picker && <><DateTimePicker value={draft} mode={picker} display="spinner" onChange={(_,v)=>{if(v)setDraft(v);}}/><Pressable style={styles.secondaryButton} onPress={()=>{const next=new Date(deadline || new Date());if(picker==='date')next.setFullYear(draft.getFullYear(),draft.getMonth(),draft.getDate());else next.setHours(draft.getHours(),draft.getMinutes(),0,0);next.setSeconds(0,0);setDeadline(next);setPicker(null);}}><Text>Готово</Text></Pressable></>}
+              <Text style={[styles.sectionHeader,{marginTop:20}]}>СВЯЗАННЫЕ ЗАКАЗЫ</Text>
+              {[...task.orders.filter(o=>!orders.some(a=>a.id===o.id)).map(o=>({id:o.id,name:getOrderDisplayName(o),historical:true})),...orders.map(o=>({id:o.id,name:o.client_name || 'Без клиента',historical:false}))].map(o=><Pressable key={o.id} disabled={saving || (o.historical && !ids.includes(o.id))} style={styles.orderCard} onPress={()=>setIds(old=>old.includes(o.id)?old.filter(x=>x!==o.id):[...old,o.id])}><Text style={{flex:1}}>{o.name}{o.historical?' · Неактивный':''}</Text><Text>{ids.includes(o.id)?'✓':'○'}</Text></Pressable>)}
+              <Pressable disabled={saving || !dirty || !!picker} style={[styles.primaryButton,{opacity:saving || !dirty || picker ? 0.5:1}]} onPress={()=>run('edit')}><Text style={styles.primaryButtonText}>{saving?'Сохранение...':'Сохранить изменения'}</Text></Pressable>
+              <Pressable disabled={saving} style={[styles.secondaryButton,{marginTop:8}]} onPress={closeEdit}><Text style={styles.secondaryButtonText}>Отмена</Text></Pressable>
+            </>}
+            {!!errorText && <Text style={{color:'#B83A3A',marginTop:12}}>{errorText}</Text>}
+          </ScrollView>
+        </View>
+      </View>
+    </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
+  overlay:{flex:1,backgroundColor:'rgba(0,0,0,0.35)',justifyContent:'flex-end'},
+  sheet:{backgroundColor:'#FFFFFF',borderTopLeftRadius:24,borderTopRightRadius:24,padding:24,paddingBottom:40,maxHeight:'90%'},
+  modalTitle:{fontSize:22,fontWeight:'700',textAlign:'center',marginBottom:20,color:'#111111'},
+  field:{backgroundColor:'#F7F7F7',borderRadius:12,padding:14,minHeight:48,color:'#111111'},
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',

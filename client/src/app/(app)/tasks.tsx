@@ -1,159 +1,310 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { router, useFocusEffect } from 'expo-router';
 import {
   Alert,
+  RefreshControl,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { useAuth } from '@/context/AuthContext';
 import {
   getTasks,
   updateTaskStatus,
 } from '@/services/tasksService';
+import { ApiError } from '@/services/api';
 import { Task, TaskStatus } from '@/types/task';
-import { SafeAreaView } from 'react-native-safe-area-context';
 
 export default function TasksScreen() {
   const { token } = useAuth();
 
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [doneExpanded, setDoneExpanded] = useState(false);
+  const [busy, setBusy] = useState(false);
 
-  const loadTasks = async () => {
-    if (!token) {
-      setLoading(false);
-      return;
-    }
+  const lock = useRef(false);
+  const generation = useRef(0);
 
-    try {
-      setLoading(true);
+  const loadTasks = useCallback(
+    async (refresh = false) => {
+      const request = ++generation.current;
 
-      const data = await getTasks(token);
+      if (refresh) {
+        setRefreshing(true);
+      }
 
-      setTasks(data);
-    } catch (error) {
-      console.error('Failed to load tasks:', error);
+      try {
+        if (!token) return;
 
-      Alert.alert(
-        'Ошибка',
-        'Не удалось загрузить задачи'
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
+        const data = await getTasks(token);
+
+        if (request === generation.current) {
+          setTasks(data);
+          setLoadError('');
+        }
+      } catch (error) {
+        if (request === generation.current) {
+          setLoadError(
+            error instanceof Error
+              ? error.message
+              : 'Не удалось загрузить задачи'
+          );
+        }
+      } finally {
+        if (request === generation.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [token]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      loadTasks();
-    }, [token])
+      void loadTasks();
+
+      return () => {
+        generation.current++;
+      };
+    }, [loadTasks])
   );
+
+  // =================================
+  // CHANGE TASK STATUS
+  // =================================
 
   const handleStatusChange = async (
     task: Task,
     status: TaskStatus
   ) => {
-    if (!token || task.status === status) {
+    if (
+      !token ||
+      task.status === status ||
+      lock.current
+    ) {
       return;
     }
 
-    try {
-      const updatedTask =
-        await updateTaskStatus(
+    lock.current = true;
+    setBusy(true);
+
+    const finish = () => {
+      lock.current = false;
+      setBusy(false);
+    };
+
+    const submit = async (
+      confirmation: {
+        confirm?: boolean;
+        expected_updated_at?: string;
+        expected_order_ids?: string[];
+      } = {}
+    ) => {
+      try {
+        const updated = await updateTaskStatus(
           token,
           task.id,
-          status
+          status,
+          confirmation
         );
 
-      setTasks((current) =>
-        current.map((item) =>
-          item.id === updatedTask.id
-            ? updatedTask
-            : item
-        )
-      );
-    } catch (error) {
-      console.error(
-        'Failed to update task:',
-        error
-      );
+        generation.current++;
+        setRefreshing(false);
 
-      Alert.alert(
-        'Ошибка',
-        'Не удалось изменить статус задачи'
-      );
-    }
+        setTasks((current) =>
+          current.map((item) =>
+            item.id === updated.id ? updated : item
+          )
+        );
+
+        finish();
+        void loadTasks();
+      } catch (error) {
+        if (
+          error instanceof ApiError &&
+          [
+            'TASK_RESTORE_CONFIRMATION_REQUIRED',
+            'SHARED_TASK_STATUS_CONFIRMATION_REQUIRED',
+            'TASK_STATUS_CHANGED',
+          ].includes(error.code ?? '')
+        ) {
+          const data = error.data as {
+            expected_updated_at?: string;
+            expected_order_ids?: string[];
+            linked_orders_count?: number;
+            is_shared?: boolean;
+            is_restoring?: boolean;
+          };
+
+          if (
+            typeof data?.expected_updated_at !==
+              'string' ||
+            !Array.isArray(data.expected_order_ids)
+          ) {
+            finish();
+
+            Alert.alert(
+              'Ошибка',
+              'Не удалось получить данные подтверждения'
+            );
+
+            return;
+          }
+
+          Alert.alert(
+            data.is_restoring
+              ? 'Восстановить задачу?'
+              : 'Изменить статус задачи?',
+
+            (error.code === 'TASK_STATUS_CHANGED'
+              ? 'Данные изменились. Подтвердите повторно.\n'
+              : '') +
+              (data.is_shared
+                ? `Связанных заказов: ${
+                    data.linked_orders_count ??
+                    data.expected_order_ids.length
+                  }.\n`
+                : '') +
+              'Статусы заказов не изменятся.',
+
+            [
+              {
+                text: 'Отмена',
+                style: 'cancel',
+                onPress: finish,
+              },
+              {
+                text: 'Подтвердить',
+                onPress: () =>
+                  void submit({
+                    confirm: true,
+                    expected_updated_at:
+                      data.expected_updated_at,
+                    expected_order_ids:
+                      data.expected_order_ids,
+                  }),
+              },
+            ],
+
+            { cancelable: false }
+          );
+
+          return;
+        }
+
+        finish();
+
+        Alert.alert(
+          'Ошибка',
+          error instanceof Error
+            ? error.message
+            : 'Не удалось изменить статус задачи'
+        );
+      }
+    };
+
+    await submit();
   };
+
+  // =================================
+  // TASK HELPERS
+  // =================================
+
+  const isOverdue = (task: Task) =>
+    task.status !== 'DONE' &&
+    !!task.deadline &&
+    new Date(task.deadline).getTime() < Date.now();
+
+  const sortTasks = (list: Task[]) =>
+    [...list].sort((a, b) => {
+      const time = (task: Task) =>
+        task.deadline &&
+        Number.isFinite(Date.parse(task.deadline))
+          ? Date.parse(task.deadline)
+          : Infinity;
+
+      return (
+        time(a) - time(b) ||
+        a.id.localeCompare(b.id)
+      );
+    });
 
   const formatDeadline = (
     value: string | null
-  ) => {
-    if (!value) return null;
+  ): {
+    date: string;
+    time: string | null;
+  } => {
+    if (!value) {
+      return {
+        date: 'Без срока',
+        time: null,
+      };
+    }
 
     const date = new Date(value);
 
     if (Number.isNaN(date.getTime())) {
-      return null;
+      return {
+        date: 'Без срока',
+        time: null,
+      };
     }
 
     const now = new Date();
 
-    const today = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate()
-    );
+    const dayKey = (d: Date) =>
+      d.toLocaleDateString('en-CA', {
+        timeZone: 'Asia/Almaty',
+      });
 
-    const tomorrow = new Date(today);
-
-    tomorrow.setDate(
-      tomorrow.getDate() + 1
-    );
-
-    const targetDay = new Date(
-      date.getFullYear(),
-      date.getMonth(),
-      date.getDate()
+    const tomorrow = new Date(
+      now.getTime() + 86400000
     );
 
     const time = date.toLocaleTimeString(
       'ru-RU',
       {
+        timeZone: 'Asia/Almaty',
         hour: '2-digit',
         minute: '2-digit',
       }
     );
 
-    if (
-      targetDay.getTime() ===
-      today.getTime()
-    ) {
-      return `Сегодня, ${time}`;
+    if (dayKey(date) === dayKey(now)) {
+      return {
+        date: 'Сегодня',
+        time,
+      };
     }
 
-    if (
-      targetDay.getTime() ===
-      tomorrow.getTime()
-    ) {
-      return `Завтра, ${time}`;
+    if (dayKey(date) === dayKey(tomorrow)) {
+      return {
+        date: 'Завтра',
+        time,
+      };
     }
 
-    return `${date.toLocaleDateString(
-      'ru-RU',
-      {
+    return {
+      date: date.toLocaleDateString('ru-RU', {
+        timeZone: 'Asia/Almaty',
         day: 'numeric',
         month: 'long',
-      }
-    )}, ${time}`;
+      }),
+      time,
+    };
   };
 
-  const getTaskOrdersText = (
-    task: Task
-  ) => {
+  const getTaskOrdersText = (task: Task) => {
     if (!task.orders?.length) {
       return 'Без привязанных заказов';
     }
@@ -169,8 +320,7 @@ export default function TasksScreen() {
       return task.orders
         .map(
           (order) =>
-            order.client_name ||
-            'Без клиента'
+            order.client_name || 'Без клиента'
         )
         .join(' · ');
     }
@@ -178,34 +328,19 @@ export default function TasksScreen() {
     return `${task.orders.length} связанных заказа`;
   };
 
-  const getStatusLabel = (
-    status: TaskStatus
-  ) => {
-    switch (status) {
-      case 'TODO':
-        return 'К выполнению';
+  // =================================
+  // TASK CARD
+  // =================================
 
-      case 'IN_PROGRESS':
-        return 'В работе';
-
-      case 'DONE':
-        return 'Выполнено';
-
-      default:
-        return '';
-    }
-  };
-
-  const renderTask = (
-    item: Task
-  ) => {
-    const deadlineText =
-      formatDeadline(item.deadline);
+  const renderTask = (item: Task) => {
+    const deadline = formatDeadline(item.deadline);
+    const overdue = isOverdue(item);
 
     return (
       <Pressable
         key={item.id}
         style={styles.taskCard}
+        disabled={busy}
         onPress={() =>
           router.push({
             pathname: '/task-details',
@@ -215,281 +350,389 @@ export default function TasksScreen() {
           })
         }
       >
-        <View style={styles.taskCardTop}>
-          <View style={styles.taskCardMain}>
-            <Text
-              style={styles.taskTitle}
-              numberOfLines={2}
+        <View style={styles.taskCardContent}>
+          <View style={styles.taskCardTop}>
+            {/* LEFT SIDE */}
+
+            <View style={styles.taskCardMain}>
+              <Text
+                style={styles.taskTitle}
+                numberOfLines={2}
+              >
+                {item.title}
+              </Text>
+
+              <Text style={styles.taskOrders}>
+                {getTaskOrdersText(item)}
+              </Text>
+            </View>
+
+            {/* RIGHT SIDE */}
+
+            <View style={styles.taskDateBlock}>
+              <Text style={styles.taskDate}>
+                {deadline.date}
+              </Text>
+
+              {deadline.time && (
+                <View style={styles.taskTimeRow}>
+                  <Ionicons
+                    name="time-outline"
+                    size={15}
+                    color="#777777"
+                  />
+
+                  <Text style={styles.taskDeadline}>
+                    Время: {deadline.time}
+                  </Text>
+                </View>
+              )}
+            </View>
+          </View>
+
+          {/* STATUS BUTTONS */}
+
+          <View style={styles.statusButtons}>
+            <Pressable
+              style={[
+                styles.statusButton,
+                item.status === 'TODO' &&
+                  styles.statusButtonActive,
+              ]}
+              disabled={busy}
+              onPress={(event) => {
+                event.stopPropagation();
+
+                void handleStatusChange(
+                  item,
+                  'TODO'
+                );
+              }}
             >
-              {item.title}
-            </Text>
-
-            <Text style={styles.taskOrders}>
-              {getTaskOrdersText(item)}
-            </Text>
-
-            {deadlineText && (
               <Text
                 style={[
-                  styles.taskDeadline,
-                  item.status === 'DONE' &&
-                    styles.taskDeadlineDone,
+                  styles.statusButtonText,
+                  item.status === 'TODO' &&
+                    styles.statusButtonTextActive,
                 ]}
               >
-                {deadlineText}
+                К выполнению
               </Text>
-            )}
-          </View>
+            </Pressable>
 
-          <View
-            style={[
-              styles.statusBadge,
-              item.status === 'TODO' &&
-                styles.statusBadgeTodo,
-              item.status === 'IN_PROGRESS' &&
-                styles.statusBadgeProgress,
-              item.status === 'DONE' &&
-                styles.statusBadgeDone,
-            ]}
-          >
-            <Text
+            <Pressable
               style={[
-                styles.statusBadgeText,
-                item.status === 'TODO' &&
-                  styles.statusBadgeTextTodo,
+                styles.statusButton,
                 item.status === 'IN_PROGRESS' &&
-                  styles.statusBadgeTextProgress,
-                item.status === 'DONE' &&
-                  styles.statusBadgeTextDone,
+                  styles.statusButtonActive,
               ]}
+              disabled={busy}
+              onPress={(event) => {
+                event.stopPropagation();
+
+                void handleStatusChange(
+                  item,
+                  'IN_PROGRESS'
+                );
+              }}
             >
-              {getStatusLabel(item.status)}
-            </Text>
+              <Text
+                style={[
+                  styles.statusButtonText,
+                  item.status === 'IN_PROGRESS' &&
+                    styles.statusButtonTextActive,
+                ]}
+              >
+                В работе
+              </Text>
+            </Pressable>
+
+            <Pressable
+              style={[
+                styles.statusButton,
+                item.status === 'DONE' &&
+                  styles.statusButtonActive,
+              ]}
+              disabled={busy}
+              onPress={(event) => {
+                event.stopPropagation();
+
+                void handleStatusChange(
+                  item,
+                  'DONE'
+                );
+              }}
+            >
+              <Text
+                style={[
+                  styles.statusButtonText,
+                  item.status === 'DONE' &&
+                    styles.statusButtonTextActive,
+                ]}
+              >
+                Готово
+              </Text>
+            </Pressable>
           </View>
         </View>
 
-        <View style={styles.statusButtons}>
-          <Pressable
-            style={[
-              styles.statusButton,
-              item.status === 'TODO' &&
-                styles.statusButtonActive,
-            ]}
-            onPress={(event) => {
-              event.stopPropagation();
+        {/* OVERDUE FOOTER */}
 
-              void handleStatusChange(
-                item,
-                'TODO'
-              );
-            }}
-          >
-            <Text
-              style={[
-                styles.statusButtonText,
-                item.status === 'TODO' &&
-                  styles.statusButtonTextActive,
-              ]}
-            >
-              К выполнению
+        {overdue && (
+          <View style={styles.overdueFooter}>
+            <Ionicons
+              name="time-outline"
+              size={15}
+              color="#B83A3A"
+            />
+
+            <Text style={styles.overdueFooterText}>
+              Задача просрочена
             </Text>
-          </Pressable>
-
-          <Pressable
-            style={[
-              styles.statusButton,
-              item.status === 'IN_PROGRESS' &&
-                styles.statusButtonActive,
-            ]}
-            onPress={(event) => {
-              event.stopPropagation();
-
-              void handleStatusChange(
-                item,
-                'IN_PROGRESS'
-              );
-            }}
-          >
-            <Text
-              style={[
-                styles.statusButtonText,
-                item.status === 'IN_PROGRESS' &&
-                  styles.statusButtonTextActive,
-              ]}
-            >
-              В работе
-            </Text>
-          </Pressable>
-
-          <Pressable
-            style={[
-              styles.statusButton,
-              item.status === 'DONE' &&
-                styles.statusButtonActive,
-            ]}
-            onPress={(event) => {
-              event.stopPropagation();
-
-              void handleStatusChange(
-                item,
-                'DONE'
-              );
-            }}
-          >
-            <Text
-              style={[
-                styles.statusButtonText,
-                item.status === 'DONE' &&
-                  styles.statusButtonTextActive,
-              ]}
-            >
-              Готово
-            </Text>
-          </Pressable>
-        </View>
+          </View>
+        )}
       </Pressable>
     );
   };
 
-  const todoTasks = tasks.filter(
-    (task) => task.status === 'TODO'
+  // =================================
+  // TASK GROUPS
+  // =================================
+
+  const todoTasks = sortTasks(
+    tasks.filter(
+      (task) => task.status === 'TODO'
+    )
   );
 
-  const inProgressTasks = tasks.filter(
-    (task) =>
-      task.status === 'IN_PROGRESS'
+  const inProgressTasks = sortTasks(
+    tasks.filter(
+      (task) => task.status === 'IN_PROGRESS'
+    )
   );
 
-  const doneTasks = tasks.filter(
-    (task) => task.status === 'DONE'
+  const doneTasks = sortTasks(
+    tasks.filter(
+      (task) => task.status === 'DONE'
+    )
   );
+
+  // =================================
+  // SCREEN
+  // =================================
 
   return (
-    <SafeAreaView style={{ flex: 1 }} edges={['top']}>
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={
-        styles.contentContainer
-      }
-      showsVerticalScrollIndicator={false}
+    <SafeAreaView
+      style={styles.safeArea}
+      edges={['top']}
     >
-      <View style={styles.header}>
-        <Pressable
-          onPress={() => router.back()}
-          hitSlop={8}
-          style={styles.backButtonContainer}
-        >
-          <Text style={styles.backButton}>
-            ←
-          </Text>
-        </Pressable>
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={
+          styles.contentContainer
+        }
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => {
+              if (!lock.current) {
+                void loadTasks(true);
+              }
+            }}
+          />
+        }
+      >
+        {/* HEADER */}
 
-        <Text style={styles.title}>
-          Задачи
-        </Text>
+        <View style={styles.header}>
+          <Pressable
+            onPress={() => router.back()}
+            hitSlop={8}
+            style={styles.backButtonContainer}
+          >
+            <Text style={styles.backButton}>
+              ←
+            </Text>
+          </Pressable>
 
-        <Pressable
-          style={styles.addButton}
-          onPress={() =>
-            router.push('/new-task')
-          }
-          accessibilityRole="button"
-          accessibilityLabel="Создать задачу"
-        >
-          <Text style={styles.addButtonText}>
-            +
-          </Text>
-        </Pressable>
-      </View>
-
-      {loading ? (
-        <View style={styles.loadingBox}>
-          <Text style={styles.emptyText}>
-            Загружаем задачи...
-          </Text>
-        </View>
-      ) : tasks.length === 0 ? (
-        <View style={styles.emptyState}>
-          <Text style={styles.emptyTitle}>
-            Задач пока нет
-          </Text>
-
-          <Text style={styles.emptyDescription}>
-            Создай первую задачу, чтобы не
-            держать рабочие дела в голове.
+          <Text style={styles.title}>
+            Задачи
           </Text>
 
           <Pressable
-            style={styles.emptyCreateButton}
+            style={styles.addButton}
             onPress={() =>
               router.push('/new-task')
             }
+            accessibilityRole="button"
+            accessibilityLabel="Создать задачу"
           >
-            <Text
-              style={
-                styles.emptyCreateButtonText
-              }
-            >
-              Создать задачу
+            <Text style={styles.addButtonText}>
+              +
             </Text>
           </Pressable>
         </View>
-      ) : (
-        <View>
-          {todoTasks.length > 0 && (
-            <View style={styles.section}>
+
+        {/* ERROR */}
+
+        {!!loadError && (
+          <Pressable
+            onPress={() => void loadTasks(true)}
+            style={styles.errorBox}
+          >
+            <Text style={styles.overdue}>
+              {loadError}
+            </Text>
+
+            <Text style={styles.emptyText}>
+              Повторить
+            </Text>
+          </Pressable>
+        )}
+
+        {/* LOADING / EMPTY STATE */}
+
+        {loading ? (
+          <View style={styles.loadingBox}>
+            <Text style={styles.emptyText}>
+              Загружаем задачи...
+            </Text>
+          </View>
+        ) : tasks.length === 0 && !loadError ? (
+          <View style={styles.emptyState}>
+            <Text style={styles.emptyTitle}>
+              Задач пока нет
+            </Text>
+
+            <Text style={styles.emptyDescription}>
+              Создай первую задачу, чтобы не
+              держать рабочие дела в голове.
+            </Text>
+
+            <Pressable
+              style={styles.emptyCreateButton}
+              onPress={() =>
+                router.push('/new-task')
+              }
+            >
               <Text
-                style={styles.sectionHeader}
+                style={styles.emptyCreateButtonText}
               >
-                К ВЫПОЛНЕНИЮ
+                Создать задачу
               </Text>
+            </Pressable>
+          </View>
+        ) : (
+          <View>
+            {/* TODO */}
 
-              {todoTasks.map(renderTask)}
-            </View>
-          )}
+            {todoTasks.length > 0 && (
+              <View style={styles.section}>
+                <Text style={styles.sectionHeader}>
+                  К ВЫПОЛНЕНИЮ
+                </Text>
 
-          {inProgressTasks.length > 0 && (
-            <View style={styles.section}>
-              <Text
-                style={styles.sectionHeader}
-              >
-                В РАБОТЕ
-              </Text>
+                {todoTasks.map(renderTask)}
+              </View>
+            )}
 
-              {inProgressTasks.map(
-                renderTask
-              )}
-            </View>
-          )}
+            {/* IN PROGRESS */}
 
-          {doneTasks.length > 0 && (
-            <View style={styles.section}>
-              <Text
-                style={styles.sectionHeader}
-              >
-                ВЫПОЛНЕННЫЕ
-              </Text>
+            {inProgressTasks.length > 0 && (
+              <View style={styles.section}>
+                <Text style={styles.sectionHeader}>
+                  В РАБОТЕ
+                </Text>
 
-              {doneTasks.map(renderTask)}
-            </View>
-          )}
-        </View>
-      )}
-    </ScrollView>
+                {inProgressTasks.map(renderTask)}
+              </View>
+            )}
+
+            {/* COMPLETED TASKS */}
+
+            {doneTasks.length > 0 && (
+              <View style={styles.section}>
+                <Pressable
+                  style={styles.doneToggle}
+                  onPress={() =>
+                    setDoneExpanded((value) => !value)
+                  }
+                  accessibilityRole="button"
+                  accessibilityState={{
+                    expanded: doneExpanded,
+                  }}
+                >
+                  <Ionicons
+                    name="checkmark-circle-outline"
+                    size={20}
+                    color="#777777"
+                  />
+
+                  <Text style={styles.doneToggleTitle}>
+                    Выполненные задачи
+                  </Text>
+
+                  <Text style={styles.doneToggleCount}>
+                    {doneTasks.length}
+                  </Text>
+
+                  <Ionicons
+                    name={
+                      doneExpanded
+                        ? 'chevron-up'
+                        : 'chevron-down'
+                    }
+                    size={18}
+                    color="#777777"
+                  />
+                </Pressable>
+
+                {doneExpanded &&
+                  doneTasks.map(renderTask)}
+              </View>
+            )}
+          </View>
+        )}
+      </ScrollView>
     </SafeAreaView>
   );
 }
 
+// =================================
+// STYLES
+// =================================
+
 const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+  },
+
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',
   },
 
   contentContainer: {
+    flexGrow: 1,
     padding: 24,
     paddingBottom: 40,
   },
+
+  overdue: {
+    color: '#B83A3A',
+    fontWeight: '600',
+  },
+
+  errorBox: {
+    padding: 12,
+    marginBottom: 12,
+    borderRadius: 12,
+    backgroundColor: '#F7F7F7',
+  },
+
+  /* HEADER */
 
   header: {
     flexDirection: 'row',
@@ -539,6 +782,8 @@ const styles = StyleSheet.create({
     fontWeight: '300',
   },
 
+  /* SECTIONS */
+
   section: {
     marginBottom: 10,
   },
@@ -552,21 +797,29 @@ const styles = StyleSheet.create({
     marginLeft: 4,
   },
 
+  /* TASK CARD */
+
   taskCard: {
     backgroundColor: '#F7F7F7',
     borderRadius: 16,
-    padding: 16,
     marginBottom: 10,
+    overflow: 'hidden',
+  },
+
+  taskCardContent: {
+    padding: 16,
   },
 
   taskCardTop: {
     flexDirection: 'row',
     alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
   },
 
   taskCardMain: {
     flex: 1,
-    paddingRight: 12,
+    minWidth: 0,
   },
 
   taskTitle: {
@@ -579,53 +832,40 @@ const styles = StyleSheet.create({
 
   taskOrders: {
     fontSize: 14,
+    lineHeight: 18,
     color: '#555555',
-    marginBottom: 5,
+  },
+
+  /* DATE AND TIME */
+
+  taskDateBlock: {
+    alignItems: 'flex-end',
+    flexShrink: 0,
+  },
+
+  taskDate: {
+    fontSize: 14,
+    lineHeight: 22,
+    fontWeight: '500',
+    color: '#777777',
+    textAlign: 'right',
+    marginBottom: 7,
+  },
+
+  taskTimeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 4,
   },
 
   taskDeadline: {
     fontSize: 13,
+    lineHeight: 18,
     color: '#777777',
   },
 
-  taskDeadlineDone: {
-    color: '#999999',
-  },
-
-  statusBadge: {
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 8,
-  },
-
-  statusBadgeTodo: {
-    backgroundColor: '#EAEAEA',
-  },
-
-  statusBadgeProgress: {
-    backgroundColor: '#E8F1FA',
-  },
-
-  statusBadgeDone: {
-    backgroundColor: '#E8F3EC',
-  },
-
-  statusBadgeText: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
-
-  statusBadgeTextTodo: {
-    color: '#555555',
-  },
-
-  statusBadgeTextProgress: {
-    color: '#286090',
-  },
-
-  statusBadgeTextDone: {
-    color: '#287044',
-  },
+  /* STATUS BUTTONS */
 
   statusButtons: {
     flexDirection: 'row',
@@ -639,6 +879,7 @@ const styles = StyleSheet.create({
   statusButton: {
     flex: 1,
     alignItems: 'center',
+    justifyContent: 'center',
     paddingVertical: 8,
     paddingHorizontal: 5,
     borderRadius: 8,
@@ -659,6 +900,51 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
   },
 
+  /* OVERDUE FOOTER */
+
+  overdueFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#F3E4E4',
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+  },
+
+  overdueFooterText: {
+    color: '#B83A3A',
+    fontSize: 12,
+    fontWeight: '500',
+  },
+
+  /* COMPLETED TASKS */
+
+  doneToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F7F7F7',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+    marginBottom: 10,
+    gap: 8,
+  },
+
+  doneToggleTitle: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '500',
+    color: '#555555',
+  },
+
+  doneToggleCount: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: '#888888',
+  },
+
+  /* LOADING */
+
   loadingBox: {
     paddingTop: 30,
   },
@@ -668,6 +954,8 @@ const styles = StyleSheet.create({
     color: '#777777',
     fontSize: 15,
   },
+
+  /* EMPTY STATE */
 
   emptyState: {
     alignItems: 'center',

@@ -1,5 +1,8 @@
+import { Ionicons } from '@expo/vector-icons';
 import {
   ActivityIndicator,
+  Alert,
+  RefreshControl,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -7,8 +10,9 @@ import {
   View,
 } from 'react-native';
 import { router, useFocusEffect } from 'expo-router';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { ApiError } from '@/services/api';
 import { useAuth } from '@/context/AuthContext';
 import { getOrders } from '@/services/ordersService';
 import {
@@ -25,6 +29,14 @@ function formatDate(date: Date) {
 
   return `${year}-${month}-${day}`;
 }
+
+function almatyDay(date: Date) {
+  if (!Number.isFinite(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Almaty', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  const part = (type: string) => parts.find(p => p.type === type)?.value ?? '';
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+function calendarToday() { return new Date(almatyDay(new Date()) + 'T12:00:00'); }
 
 function getMonthName(date: Date) {
   return date.toLocaleDateString('ru-RU', {
@@ -52,25 +64,13 @@ function getOrderStatusLabel(status: string) {
   }
 }
 
-function getStatusLabel(status: TaskStatus) {
-  switch (status) {
-    case 'TODO':
-      return 'К выполнению';
-    case 'IN_PROGRESS':
-      return 'В работе';
-    case 'DONE':
-      return 'Выполнено';
-    default:
-      return '';
-  }
-}
 
 function getTaskDate(task: Task) {
   if (!task.deadline) {
     return null;
   }
 
-  return formatDate(new Date(task.deadline));
+  return almatyDay(new Date(task.deadline));
 }
 
 function getOrderDate(order: Order) {
@@ -78,7 +78,9 @@ function getOrderDate(order: Order) {
     return null;
   }
 
-  return formatDate(new Date(order.order_date));
+  const value = order.order_date;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  return almatyDay(new Date(value)) || null;
 }
 
 function getDaysInMonth(date: Date) {
@@ -131,6 +133,7 @@ function formatTaskDeadline(value: string | null) {
   return date.toLocaleTimeString('ru-RU', {
     hour: '2-digit',
     minute: '2-digit',
+    timeZone: 'Asia/Almaty',
   });
 }
 
@@ -163,80 +166,82 @@ export default function Calendar() {
   const { token } = useAuth();
 
   const [currentMonth, setCurrentMonth] = useState(
-    new Date()
+    calendarToday()
   );
 
   const [selectedDate, setSelectedDate] = useState(
-    formatDate(new Date())
+    almatyDay(new Date())
   );
 
   const [orders, setOrders] = useState<Order[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const today = formatDate(new Date());
+  const today = almatyDay(new Date());
 
-  const loadCalendar = async () => {
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-
+  const [, setClock] = useState(0);
+  useEffect(() => { const timer = setInterval(() => setClock(v => v + 1), 30000); return () => clearInterval(timer); }, []);
+  const overdueOrder = (o: Order) => ['ACCEPTED','IN_PROGRESS','AWAITING_PICKUP'].includes(o.status) && !!getOrderDate(o) && (getOrderDate(o)! < today || (getOrderDate(o) === today && !!o.order_time && Date.parse(today + 'T' + o.order_time.slice(0,5) + ':00+05:00') < Date.now()));
+  const overdueTask = (t: Task) => t.status !== 'DONE' && !!t.deadline && Date.parse(t.deadline) < Date.now();
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [doneExpanded, setDoneExpanded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const generation = useRef(0);
+  const loadCalendar = useCallback(async (refresh = false) => {
+    const request = ++generation.current;
+    if (refresh) setRefreshing(true);
     try {
-      setLoading(true);
-
-      const [ordersData, tasksData] = await Promise.all([
-        getOrders(token),
-        getTasks(token),
-      ]);
-
-      setOrders(ordersData);
-      setTasks(tasksData);
+      if (!token) return;
+      const [ordersData, data] = await Promise.all([getOrders(token), getTasks(token)]);
+      if (request === generation.current) {
+        setOrders(ordersData.filter(o => !['DRAFT', 'CANCELLED'].includes(o.status)));
+        setTasks(data);
+        setLoadError('');
+      }
     } catch (error) {
-      console.error(
-        'Failed to load calendar:',
-        error
-      );
+      if (request === generation.current) setLoadError(error instanceof Error ? error.message : 'Не удалось загрузить данные');
     } finally {
-      setLoading(false);
+      if (request === generation.current) { setLoading(false); setRefreshing(false); }
     }
-  };
+  }, [token]);
 
-  useFocusEffect(
-    useCallback(() => {
-      loadCalendar();
-    }, [token])
-  );
+  useFocusEffect(useCallback(() => {
+    void loadCalendar();
+    return () => { generation.current++; };
+  }, [loadCalendar]));
 
-  const handleStatusChange = async (
-    task: Task,
-    status: TaskStatus
-  ) => {
-    if (!token || task.status === status) {
-      return;
-    }
-
-    try {
-      const updatedTask =
-        await updateTaskStatus(
-          token,
-          task.id,
-          status
-        );
-
-      setTasks((current) =>
-        current.map((item) =>
-          item.id === updatedTask.id
-            ? updatedTask
-            : item
-        )
-      );
-    } catch (error) {
-      console.error(
-        'Failed to update task:',
-        error
-      );
-    }
+  const handleStatusChange = async (task: Task, status: TaskStatus) => {
+    if (!token || task.status === status || lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    const finish = () => { lock.current = false; setBusy(false); };
+    const submit = async (confirmation: { confirm?: boolean; expected_updated_at?: string; expected_order_ids?: string[] } = {}) => {
+      try {
+        const updated = await updateTaskStatus(token, task.id, status, confirmation);
+        generation.current++;
+        setRefreshing(false);
+        setTasks(current => current.map(item => item.id === updated.id ? updated : item));
+        finish();
+        void loadCalendar();
+      } catch (error) {
+        if (error instanceof ApiError && ['TASK_RESTORE_CONFIRMATION_REQUIRED', 'SHARED_TASK_STATUS_CONFIRMATION_REQUIRED', 'TASK_STATUS_CHANGED'].includes(error.code ?? '')) {
+          const data = error.data as { expected_updated_at?: string; expected_order_ids?: string[]; linked_orders_count?: number; is_shared?: boolean; is_restoring?: boolean };
+          if (typeof data?.expected_updated_at !== 'string' || !Array.isArray(data.expected_order_ids)) {
+            finish(); Alert.alert('Ошибка', 'Не удалось получить данные подтверждения'); return;
+          }
+          Alert.alert(data.is_restoring ? 'Восстановить задачу?' : 'Изменить статус задачи?',
+            (error.code === 'TASK_STATUS_CHANGED' ? 'Данные изменились. Подтвердите повторно.\n' : '') +
+            (data.is_shared ? `Связанных заказов: ${data.linked_orders_count ?? data.expected_order_ids.length}.\n` : '') + 'Статусы заказов не изменятся.',
+            [{ text: 'Отмена', style: 'cancel', onPress: finish }, { text: 'Подтвердить', onPress: () => void submit({ confirm: true, expected_updated_at: data.expected_updated_at, expected_order_ids: data.expected_order_ids }) }], { cancelable: false });
+          return;
+        }
+        finish();
+        Alert.alert('Ошибка', error instanceof Error ? error.message : 'Не удалось изменить статус задачи');
+      }
+    };
+    await submit();
   };
 
   const goToPreviousMonth = () => {
@@ -275,12 +280,15 @@ export default function Calendar() {
   const selectedOrders = orders.filter(
     (order) =>
       getOrderDate(order) === selectedDate
-  );
+  ).sort((a,b) => (a.order_time || '99:99').localeCompare(b.order_time || '99:99') || a.id.localeCompare(b.id));
 
   const selectedTasks = tasks.filter(
     (task) =>
       getTaskDate(task) === selectedDate
-  );
+  ).sort((a,b) => Date.parse(a.deadline ?? '') - Date.parse(b.deadline ?? '') || a.id.localeCompare(b.id));
+  const doneTasks = selectedTasks.filter(t => t.status === 'DONE');
+  const activeTasks = selectedTasks.filter(t => t.status !== 'DONE');
+  const shownTasks = [...activeTasks, ...(doneTasks.length ? [null] : []), ...(doneExpanded ? doneTasks : [])];
 
   const getOrderCount = (date: string) => {
     return orders.filter(
@@ -314,6 +322,7 @@ export default function Calendar() {
         styles.contentContainer
       }
       showsVerticalScrollIndicator={false}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void loadCalendar(true)} />} 
     >
       <View style={styles.header}>
         <Text style={styles.title}>
@@ -321,6 +330,7 @@ export default function Calendar() {
         </Text>
       </View>
 
+      {!!loadError && <Pressable style={styles.emptyCard} onPress={() => void loadCalendar(true)}><Text style={styles.overdueText}>{loadError}</Text><Text style={styles.retry}>Повторить</Text></Pressable>}
       <View style={styles.monthHeader}>
         <Pressable
           style={styles.monthButton}
@@ -402,7 +412,7 @@ export default function Calendar() {
               key={dateString}
               style={styles.dayCell}
               onPress={() =>
-                setSelectedDate(dateString)
+                { setSelectedDate(dateString); setDoneExpanded(false); }
               }
             >
               <View
@@ -492,6 +502,7 @@ export default function Calendar() {
                   })
                 }
               >
+                <View style={styles.orderCardContent}>
                 <View
                   style={styles.orderTimeBlock}
                 >
@@ -543,9 +554,7 @@ export default function Calendar() {
                         styles.orderStatus
                       }
                     >
-                      {getOrderStatusLabel(
-                        order.status
-                      )}
+                      {getOrderStatusLabel(order.status)}
                     </Text>
                   </View>
                 </View>
@@ -553,8 +562,15 @@ export default function Calendar() {
                 <Text
                   style={styles.orderPrice}
                 >
-                  {order.total} ₸
+                  {Number(order.total).toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₸
                 </Text>
+                </View>
+                {overdueOrder(order) && (
+                  <View style={styles.overdueFooter}>
+                    <Ionicons name="time-outline" size={15} color="#B83A3A" />
+                    <Text style={styles.overdueFooterText}>Заказ просрочен</Text>
+                  </View>
+                )}
               </Pressable>
             );
           })
@@ -583,7 +599,19 @@ export default function Calendar() {
             </Text>
           </View>
         ) : (
-          selectedTasks.map((task) => {
+          shownTasks.map((task) => {
+            if (task === null) {
+              return (
+                <Pressable key="completed-tasks-toggle" style={styles.doneToggle}
+                  onPress={() => setDoneExpanded(v => !v)}
+                  accessibilityRole="button" accessibilityState={{ expanded: doneExpanded }}>
+                  <Ionicons name="checkmark-circle-outline" size={20} color="#777777" />
+                  <Text style={styles.doneToggleTitle}>Выполненные задачи</Text>
+                  <Text style={styles.doneToggleCount}>{doneTasks.length}</Text>
+                  <Ionicons name={doneExpanded ? 'chevron-up' : 'chevron-down'} size={18} color="#777777" />
+                </Pressable>
+              );
+            }
             const deadlineText =
               formatTaskDeadline(
                 task.deadline
@@ -603,6 +631,7 @@ export default function Calendar() {
                   })
                 }
               >
+                <View style={styles.taskCardContent}>
                 <View
                   style={styles.taskCardTop}
                 >
@@ -628,53 +657,13 @@ export default function Calendar() {
                       )}
                     </Text>
 
-                    {deadlineText && (
-                      <Text
-                        style={[
-                          styles.taskDeadline,
-                          task.status ===
-                            'DONE' &&
-                            styles.taskDeadlineDone,
-                        ]}
-                      >
-                        {deadlineText}
-                      </Text>
-                    )}
                   </View>
-
-                  <View
-                    style={[
-                      styles.statusBadge,
-                      task.status ===
-                        'TODO' &&
-                        styles.statusBadgeTodo,
-                      task.status ===
-                        'IN_PROGRESS' &&
-                        styles.statusBadgeProgress,
-                      task.status ===
-                        'DONE' &&
-                        styles.statusBadgeDone,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.statusBadgeText,
-                        task.status ===
-                          'TODO' &&
-                          styles.statusBadgeTextTodo,
-                        task.status ===
-                          'IN_PROGRESS' &&
-                          styles.statusBadgeTextProgress,
-                        task.status ===
-                          'DONE' &&
-                          styles.statusBadgeTextDone,
-                      ]}
-                    >
-                      {getStatusLabel(
-                        task.status
-                      )}
-                    </Text>
-                  </View>
+                  {deadlineText && (
+                    <View style={styles.taskTimeRow}>
+                      <Ionicons name="time-outline" size={15} color="#777777" />
+                      <Text style={styles.taskDeadline}>Время: {deadlineText}</Text>
+                    </View>
+                  )}
                 </View>
 
                 <View
@@ -687,6 +676,7 @@ export default function Calendar() {
                         'TODO' &&
                         styles.statusButtonActive,
                     ]}
+                    disabled={busy}
                     onPress={(event) => {
                       event.stopPropagation();
 
@@ -715,6 +705,7 @@ export default function Calendar() {
                         'IN_PROGRESS' &&
                         styles.statusButtonActive,
                     ]}
+                    disabled={busy}
                     onPress={(event) => {
                       event.stopPropagation();
 
@@ -743,6 +734,7 @@ export default function Calendar() {
                         'DONE' &&
                         styles.statusButtonActive,
                     ]}
+                    disabled={busy}
                     onPress={(event) => {
                       event.stopPropagation();
 
@@ -764,6 +756,13 @@ export default function Calendar() {
                     </Text>
                   </Pressable>
                 </View>
+                </View>
+                {overdueTask(task) && (
+                  <View style={styles.overdueFooter}>
+                    <Ionicons name="time-outline" size={15} color="#B83A3A" />
+                    <Text style={styles.overdueFooterText}>Задача просрочена</Text>
+                  </View>
+                )}
               </Pressable>
             );
           })
@@ -774,6 +773,20 @@ export default function Calendar() {
 }
 
 const styles = StyleSheet.create({
+  overdueFooter: {
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    backgroundColor: '#F3E4E4', paddingHorizontal: 16, paddingVertical: 8,
+  },
+  overdueFooterText: { color: '#B83A3A', fontSize: 12, fontWeight: '500' },
+  taskTimeRow: { flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 },
+  retry: { color: '#208AEF', marginTop: 8, fontWeight: '600' },
+  doneToggle: {
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+    backgroundColor: '#F7F7F7', borderRadius: 12,
+    paddingHorizontal: 14, paddingVertical: 13, marginBottom: 10,
+  },
+  doneToggleTitle: { flex: 1, fontSize: 14, fontWeight: '500', color: '#555555' },
+  doneToggleCount: { fontSize: 14, color: '#888888' },
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',
@@ -781,7 +794,7 @@ const styles = StyleSheet.create({
 
   contentContainer: {
     padding: 24,
-    paddingBottom: 100,
+    paddingBottom: 30,
   },
 
   center: {
@@ -956,12 +969,10 @@ const styles = StyleSheet.create({
    */
 
   orderCard: {
-    minHeight: 76,
-    backgroundColor: '#F7F7F7',
-    borderRadius: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    marginBottom: 10,
+    backgroundColor: '#F7F7F7', borderRadius: 16, marginBottom: 10, overflow: 'hidden',
+  },
+  orderCardContent: {
+    minHeight: 76, paddingHorizontal: 16, paddingVertical: 12,
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -1032,11 +1043,9 @@ const styles = StyleSheet.create({
   },
 
   taskCard: {
-    backgroundColor: '#F7F7F7',
-    borderRadius: 16,
-    padding: 16,
-    marginBottom: 10,
+    backgroundColor: '#F7F7F7', borderRadius: 16, marginBottom: 10, overflow: 'hidden',
   },
+  taskCardContent: { padding: 16 },
 
   taskCardTop: {
     flexDirection: 'row',
@@ -1137,6 +1146,9 @@ const styles = StyleSheet.create({
   statusButtonTextActive: {
     color: '#FFFFFF',
   },
+   overdueText: {
+  color: '#B83A3A',
+},
 
   emptyCard: {
     backgroundColor: '#F7F7F7',

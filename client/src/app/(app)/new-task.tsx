@@ -1,12 +1,13 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 
-import { router, useFocusEffect } from 'expo-router';
+import { router, useFocusEffect, useNavigation } from 'expo-router';
 
 import DateTimePicker from '@react-native-community/datetimepicker';
 
 import {
   ActivityIndicator,
   Alert,
+  Keyboard,
   Platform,
   Pressable,
   ScrollView,
@@ -29,10 +30,17 @@ import { Order } from '@/types/order';
 const ACTIVE_ORDER_STATUSES = [
   'ACCEPTED',
   'IN_PROGRESS',
+  'AWAITING_PICKUP',
 ];
 
 export default function NewTaskScreen() {
   const { token } = useAuth();
+  const navigation = useNavigation();
+  const lock = useRef(false);
+  const saved = useRef(false);
+  const retry = useRef<{ body: string; key: string } | null>(null);
+  const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
 
   const [orders, setOrders] = useState<Order[]>([]);
 
@@ -45,7 +53,7 @@ export default function NewTaskScreen() {
   const [title, setTitle] = useState('');
 
   const [deadline, setDeadline] =
-    useState<Date | null>(new Date());
+    useState<Date | null>(null);
 
   const [showDatePicker, setShowDatePicker] =
     useState(false);
@@ -109,17 +117,13 @@ export default function NewTaskScreen() {
 
     try {
       setLoading(true);
+      setLoadError('');
 
       const data = await getOrders(token);
 
       setOrders(data);
     } catch (error) {
-      console.error(error);
-
-      Alert.alert(
-        'Ошибка',
-        'Не удалось загрузить заказы'
-      );
+      setLoadError(error instanceof Error ? error.message : 'Не удалось загрузить заказы');
     } finally {
       setLoading(false);
     }
@@ -145,42 +149,49 @@ export default function NewTaskScreen() {
     );
   };
 
+  const changed = Boolean(title.trim() || deadline || selectedOrderIds.length);
+  // Protect both the back button and navigation gestures.
+  const allowLeave = useRef(false);
+  useFocusEffect(useCallback(() => navigation.addListener('beforeRemove', event => {
+    if (saved.current || allowLeave.current) return;
+    if (lock.current) { event.preventDefault(); return; }
+    if (!changed) return;
+    event.preventDefault();
+    Alert.alert('Несохранённые изменения', 'Выйти без сохранения?', [
+      { text: 'Остаться', style: 'cancel' },
+      { text: 'Выйти', style: 'destructive', onPress: () => {
+        allowLeave.current = true;
+        navigation.dispatch(event.data.action);
+      } },
+    ]);
+  }), [navigation, changed]));
+
   const handleCreateTask = async () => {
-    if (!token) {
-      return;
+    if (!token || lock.current || saved.current) return;
+    setError('');
+    if (!title.trim()) { setError('Укажите название задачи.'); return; }
+    if (deadline && !Number.isFinite(deadline.getTime())) {
+      setError('Укажите корректный срок.'); return;
     }
-
-    if (!title.trim()) {
-      Alert.alert(
-        'Введите название',
-        'Укажите название задачи.'
-      );
-
-      return;
+    if (selectedOrderIds.length && (loading || loadError || selectedOrderIds.some(id => !activeOrders.some(o => o.id === id)))) {
+      setError('Проверьте выбранные заказы. Некоторые из них недоступны.'); return;
     }
-
+    const payload = { title: title.trim(), deadline: deadline?.toISOString() ?? null, order_ids: [...selectedOrderIds].sort() };
+    const body = JSON.stringify(payload);
+    if (retry.current?.body !== body) {
+      retry.current = { body, key: `task-${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}` };
+    }
+    lock.current = true;
+    setSaving(true);
+    Keyboard.dismiss();
     try {
-      setSaving(true);
-
-      await createTask(token, {
-        title: title.trim(),
-
-        deadline: deadline
-          ? deadline.toISOString()
-          : null,
-
-        order_ids: selectedOrderIds,
-      });
-
-      router.replace('/tasks');
+      await createTask(token, payload, retry.current.key);
+      saved.current = true;
+      router.back();
     } catch (error) {
-      console.error(error);
-
-      Alert.alert(
-        'Ошибка',
-        'Не удалось создать задачу'
-      );
+      setError(error instanceof Error ? error.message : 'Не удалось создать задачу');
     } finally {
+      lock.current = false;
       setSaving(false);
     }
   };
@@ -207,7 +218,7 @@ export default function NewTaskScreen() {
       return '';
     }
 
-    const date = new Date(dateString);
+    const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(dateString) ? `${dateString}T12:00:00` : dateString);
 
     return date.toLocaleDateString('ru-RU', {
       day: '2-digit',
@@ -221,7 +232,7 @@ export default function NewTaskScreen() {
       return '';
     }
 
-    const date = new Date(dateString);
+    const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(dateString) ? `${dateString}T12:00:00` : dateString);
 
     return date
       .toLocaleDateString('ru-RU', {
@@ -338,7 +349,7 @@ export default function NewTaskScreen() {
           <View style={styles.headerSpacer} />
         </View>
 
-        <View style={styles.form}>
+        <View style={styles.form} pointerEvents={saving ? 'none' : 'auto'}>
           <Text style={styles.sectionLabel}>
             НАЗВАНИЕ ЗАДАЧИ
           </Text>
@@ -347,7 +358,8 @@ export default function NewTaskScreen() {
             <TextInput
               style={styles.input}
               value={title}
-              onChangeText={setTitle}
+              onChangeText={value => { setTitle(value); setError(''); }}
+              editable={!saving}
               placeholder="Например, подготовить заказ"
               placeholderTextColor="#999999"
             />
@@ -529,6 +541,11 @@ export default function NewTaskScreen() {
               <View style={styles.loadingContainer}>
                 <ActivityIndicator />
               </View>
+             ) : loadError ? (
+              <View style={styles.emptyOrders}>
+                <Text style={styles.emptyOrdersText}>{loadError}</Text>
+                <Pressable onPress={loadOrders}><Text style={styles.retryText}>Повторить</Text></Pressable>
+              </View>
             ) : activeOrders.length === 0 ? (
               <View style={styles.emptyOrders}>
                 <Text style={styles.emptyOrdersTitle}>
@@ -646,6 +663,12 @@ export default function NewTaskScreen() {
             )}
           </View>
 
+          {selectedOrderIds.some(id => !activeOrders.some(o => o.id === id)) && !loading && !loadError && (
+            <Pressable onPress={() => setSelectedOrderIds(ids => ids.filter(id => activeOrders.some(o => o.id === id)))}>
+              <Text style={styles.errorText}>Некоторые заказы недоступны. Убрать их из выбора</Text>
+            </Pressable>
+          )}
+          {error ? <Text style={styles.errorText}>{error}</Text> : null}
           {/* СОЗДАТЬ ЗАДАЧУ */}
 
           <Pressable
@@ -681,6 +704,8 @@ export default function NewTaskScreen() {
 }
 
 const styles = StyleSheet.create({
+  errorText: { color: '#B83A3A', fontSize: 13, marginVertical: 10 },
+  retryText: { color: '#286090', fontWeight: '600', marginTop: 10 },
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',

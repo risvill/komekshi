@@ -1,5 +1,6 @@
 import {
   router,
+  useNavigation,
   useFocusEffect,
   useLocalSearchParams,
 } from 'expo-router';
@@ -39,6 +40,8 @@ import { getClients } from '@/services/clientsService';
 import { Client } from '@/types/client';
 import { getProducts } from '@/services/productsService';
 import { Product } from '@/types/product';
+import { usePreventRemove } from '@react-navigation/native';
+import { ApiError } from '@/services/api';
 import { createOrder } from '@/services/ordersService';
 import { OrderItem } from '@/types/orderItem';
 import type { DeliveryType } from '@/types/order';
@@ -66,6 +69,12 @@ function formatPhoneNumber(phone: string) {
 
 export default function NewOrder() {
   const { token } = useAuth();
+  const navigation = useNavigation();
+  const lock = useRef(false);
+  const exitLock = useRef(false);
+  const pendingRequest = useRef<{ body: string; key: string } | null>(null);
+  const [destination, setDestination] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState('');
 
   const scrollRef = useRef<ScrollView>(null);
   const discountInputRef = useRef<TextInput>(null);
@@ -371,98 +380,84 @@ export default function NewOrder() {
     );
   };
 
-  const orderTotal = items.reduce(
-    (sum, item) => sum + item.price * item.quantity,
-    0
-  );
+  const orderTotal = Number(items.reduce(
+    (sum, item) => sum + Number(item.price) * Number(item.quantity), 0
+  ).toFixed(2));
+  const normalizedDiscount = discountValue.trim().replace(',', '.');
+  const numericDiscount = Number(normalizedDiscount);
+  const discountError = discountType === null ? '' :
+    !/^\d+(\.\d{1,2})?$/.test(normalizedDiscount) || !Number.isFinite(numericDiscount)
+      ? 'Введите корректную скидку (до двух знаков после запятой)' :
+    discountType === 'PERCENT' && numericDiscount > 100 ? 'Скидка не может превышать 100%' :
+    discountType === 'FIXED' && numericDiscount > orderTotal ? 'Скидка не может превышать стоимость товаров' : '';
+  const finalTotal = Number((orderTotal - (discountError ? 0 :
+    discountType === 'PERCENT' ? orderTotal * numericDiscount / 100 :
+    discountType === 'FIXED' ? numericDiscount : 0)).toFixed(2));
+  const discountAmount = Number((orderTotal - finalTotal).toFixed(2));
+  const dirty = Boolean(selectedClientId || items.length || orderDate || orderTime || deliveryType || discountType);
+  usePreventRemove(!destination && (dirty || creating), ({ data }) => {
+    if (lock.current || exitLock.current) return;
+    exitLock.current = true;
+    Alert.alert('Несохранённые изменения', 'Выйти без сохранения заказа?', [
+      { text: 'Продолжить', style: 'cancel', onPress: () => { exitLock.current = false; } },
+      { text: 'Не сохранять', style: 'destructive', onPress: () => {
+        exitLock.current = false;
+        navigation.dispatch(data.action);
+      } },
+    ], { cancelable: false });
+  });
+  useEffect(() => {
+    if (destination) router.replace({ pathname: '/order-details', params: { id: destination } });
+  }, [destination]);
 
-  const discountAmount =
-    discountType === 'PERCENT'
-      ? orderTotal * (Number(discountValue) / 100)
-      : discountType === 'FIXED'
-        ? Number(discountValue)
-        : 0;
-
-  const finalTotal = Math.max(
-    0,
-    orderTotal - discountAmount
-  );
-
-  // СОЗДАНИЕ ЗАКАЗА
-
-  const handleCreateOrder = async () => {
-    if (!token) {
-      return;
+  const handleCreateOrder = async (status: 'DRAFT' | 'ACCEPTED') => {
+    if (!token || lock.current || destination) return;
+    setSubmitError('');
+    if (discountError) { setSubmitError(discountError); return; }
+    if (!Number.isFinite(orderTotal) || orderTotal > 9999999999.99) {
+      setSubmitError('Некорректная стоимость заказа'); return;
     }
-
-    if (!orderTotal || orderTotal <= 0) {
-      Alert.alert(
-        'Ошибка',
-        'Добавьте хотя бы один товар'
-      );
-      return;
+    if (items.some(item => !products.some(product => product.id === item.product_id))) { setSubmitError('Некоторые товары недоступны. Обновите состав заказа'); return; }
+    if (status === 'ACCEPTED') {
+      if (!selectedClient) { setSubmitError('Выберите клиента'); return; }
+      if (!items.length) { setSubmitError('Добавьте хотя бы один товар'); return; }
+      if (!orderDate) { setSubmitError('Укажите дату заказа'); return; }
+      if (deliveryType === 'DELIVERY' && !deliveryAddress?.address.trim()) {
+        setSubmitError('Укажите адрес доставки'); return;
+      }
     }
-
-    if (deliveryType === 'DELIVERY' && !deliveryAddress?.address.trim()) {
-      Alert.alert('Ошибка', 'Укажите адрес доставки');
-      return;
+    const payload = {
+      status,
+      client_id: selectedClientId ?? undefined,
+      delivery_type: deliveryType,
+      address: deliveryType === 'DELIVERY' ? deliveryAddress?.address ?? null : null,
+      address_id: deliveryType === 'DELIVERY' ? deliveryAddress?.address_id ?? null : null,
+      address_label: deliveryType === 'DELIVERY' ? deliveryAddress?.address_label ?? null : null,
+      save_address: deliveryType === 'DELIVERY' && Boolean(selectedClientId) && Boolean(deliveryAddress?.save_address),
+      order_date: orderDate || undefined,
+      order_time: orderTime || undefined,
+      discount_type: discountType || undefined,
+      discount_value: discountType ? numericDiscount : undefined,
+      items: items.map(item => ({ product_id: item.product_id ?? undefined, name: item.name,
+        quantity: item.quantity, price: item.price, unit: item.unit })),
+    };
+    const body = JSON.stringify(payload);
+    if (pendingRequest.current && pendingRequest.current.body !== body) {
+      setSubmitError('Предыдущий запрос мог сохраниться. Повторите его с прежними данными или проверьте список заказов.'); return;
     }
-
+    if (!pendingRequest.current) pendingRequest.current = { body, key: `order-${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}` };
+    lock.current = true;
+    setCreating(true);
+    Keyboard.dismiss();
     try {
-      setCreating(true);
-
-      const newOrder = await createOrder(token, {
-        client_id: selectedClientId ?? undefined,
-        delivery_type: deliveryType,
-        address: deliveryType === 'DELIVERY' ? deliveryAddress?.address ?? null : null,
-        address_id: deliveryType === 'DELIVERY' ? deliveryAddress?.address_id ?? null : null,
-        address_label: deliveryType === 'DELIVERY' ? deliveryAddress?.address_label ?? null : null,
-        save_address: deliveryType === 'DELIVERY' && Boolean(selectedClientId) && Boolean(deliveryAddress?.save_address),
-
-        order_date: orderDate || undefined,
-        order_time: orderTime || undefined,
-
-        discount_type: discountType || undefined,
-
-        discount_value: discountType
-          ? Number(discountValue) || 0
-          : undefined,
-
-        items: items.map((item) => ({
-          product_id: item.product_id ?? undefined,
-          name: item.name,
-          quantity: item.quantity,
-          price: item.price,
-          unit: item.unit,
-        })),
-      });
-
-      console.log('created order:', newOrder);
-
-      Alert.alert(
-        'Готово',
-        'Заказ создан',
-        [
-          {
-            text: 'Открыть заказ',
-            onPress: () =>
-              router.replace({
-                pathname: '/order-details',
-                params: {
-                  id: newOrder.id,
-                },
-              }),
-          },
-        ]
-      );
+      const result = await createOrder(token, payload, pendingRequest.current.key);
+      pendingRequest.current = null;
+      setDestination(result.id);
     } catch (error) {
-      console.error(error);
-
-      Alert.alert(
-        'Ошибка',
-        'Не удалось создать заказ'
-      );
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.code !== 'OPERATION_IN_PROGRESS') pendingRequest.current = null;
+      setSubmitError(error instanceof Error ? error.message : 'Не удалось создать заказ');
     } finally {
+      lock.current = false;
       setCreating(false);
     }
   };
@@ -516,7 +511,7 @@ export default function NewOrder() {
           <View style={styles.headerSpacer} />
         </View>
 
-        <View style={styles.form}>
+        <View style={styles.form} pointerEvents={creating || destination ? 'none' : 'auto'}>
           {/* КЛИЕНТ */}
 
           <Text style={styles.sectionLabel}>
@@ -920,7 +915,8 @@ export default function NewOrder() {
                 style={styles.discountInput}
                 value={discountValue}
                 onChangeText={setDiscountValue}
-                keyboardType="numeric"
+                keyboardType="decimal-pad"
+                editable={!creating && !destination}
                 onFocus={handleDiscountFocus}
                 placeholder={
                   discountType === 'PERCENT'
@@ -938,6 +934,7 @@ export default function NewOrder() {
             </View>
           )}
 
+          {!!discountError && <Text style={styles.formError}>{discountError}</Text>}
           {/* ИТОГО */}
 
           <View style={styles.totalCard}>
@@ -982,6 +979,7 @@ export default function NewOrder() {
             </View>
           </View>
 
+          {!!submitError && <Text style={styles.formError}>{submitError}</Text>}
           {/* СОЗДАТЬ */}
 
           <Pressable
@@ -989,14 +987,18 @@ export default function NewOrder() {
               styles.createButton,
               creating && styles.createButtonDisabled,
             ]}
-            onPress={handleCreateOrder}
+            onPress={() => void handleCreateOrder('ACCEPTED')}
             disabled={creating}
           >
             <Text style={styles.createButtonText}>
               {creating
                 ? 'Создаём...'
-                : 'Создать заказ'}
+                : 'Принять заказ'}
             </Text>
+          </Pressable>
+          <Pressable style={[styles.draftButton, creating && styles.createButtonDisabled]}
+            disabled={creating || !!destination} onPress={() => void handleCreateOrder('DRAFT')}>
+            <Text style={styles.draftButtonText}>Сохранить черновик</Text>
           </Pressable>
         </View>
       </ScrollView>
@@ -1005,6 +1007,9 @@ export default function NewOrder() {
 }
 
 const styles = StyleSheet.create({
+  formError: { color: '#B83A3A', fontSize: 13, marginTop: 10 },
+  draftButton: { marginTop: 10, height: 54, borderRadius: 16, backgroundColor: '#F7F7F7', alignItems: 'center', justifyContent: 'center' },
+  draftButtonText: { fontSize: 15, fontWeight: '600', color: '#555555' },
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',

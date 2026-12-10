@@ -391,7 +391,7 @@ export default function Clients() {
                   />
 
                   <Text style={styles.menuText}>
-                    Удалить / архивировать
+                    Удалить / Архивировать
                   </Text>
                 </Pressable>
               )}
@@ -562,7 +562,7 @@ const styles = StyleSheet.create({
 
   content: {
     padding: 24,
-    paddingBottom: 100,
+    paddingBottom: 30,
   },
 
   center: {

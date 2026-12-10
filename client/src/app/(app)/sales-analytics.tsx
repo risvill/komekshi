@@ -1,7 +1,7 @@
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { Ionicons } from '@expo/vector-icons';
-import { router } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import { router, useFocusEffect } from 'expo-router';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -19,6 +19,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '@/context/AuthContext';
 import { getSalesAnalytics } from '@/services/analyticsService';
 import { SalesAnalytics } from '@/types/analytics';
+
+type ExtendedSales = SalesAnalytics & { summary: SalesAnalytics['summary'] & { gross_sales: number; total_discounts: number }; order_statuses: { completed_count: number; active_count: number; cancelled_count: number }; top_clients: { client_id: string; client_name: string; orders_count: number; total_sales: number }[] };
 
 type Period = 'week' | 'month' | 'year' | 'custom';
 type Range = { start: string; end: string };
@@ -70,11 +72,11 @@ function formatDate(date: Date) {
 }
 
 function formatMoney(value: number) {
-  return `${Math.round(value).toLocaleString('ru-RU')} ₸`;
+  return `${Number(value ?? 0).toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₸`;
 }
 
 function formatNumber(value: number) {
-  return value.toLocaleString('ru-RU');
+  return Number(value ?? 0).toLocaleString('ru-RU');
 }
 
 function shortDate(value: string) {
@@ -84,7 +86,8 @@ function shortDate(value: string) {
 }
 
 function getPeriodRange(period: Period, offset: number) {
-  const now = new Date();
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Almaty', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  const now = parseDate(['year','month','day'].map(type => parts.find(p => p.type === type)?.value).join('-'));
 
   let start = new Date(now);
   let end = new Date(now);
@@ -218,13 +221,19 @@ export default function SalesAnalyticsScreen() {
     useState<ChartMode>('sales');
 
   const [data, setData] =
-    useState<SalesAnalytics | null>(null);
+    useState<ExtendedSales | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
 
+  const [showAllClients, setShowAllClients] = useState(false);
+  const focusedOnce = useRef(false);
+  useFocusEffect(useCallback(() => {
+    if (focusedOnce.current) setReloadKey(v => v + 1);
+    focusedOnce.current = true;
+  }, []));
   const [showAllProducts, setShowAllProducts] =
     useState(false);
 
@@ -243,7 +252,7 @@ export default function SalesAnalyticsScreen() {
   const [contentWidth, setContentWidth] = useState(0);
   const [scrollX, setScrollX] = useState(0);
   const range = period === 'custom' ? customRange : getPeriodRange(period, offset);
-  const today = formatDate(new Date());
+  const today = getPeriodRange('month', 0).end;
   const nextCustom = shiftRange(customRange, 1);
   const canGoNext = period === 'custom' ? nextCustom.end <= today : offset < 0;
   const resetSelection = () => {
@@ -295,7 +304,7 @@ export default function SalesAnalyticsScreen() {
         );
 
         if (active) {
-          setData(result);
+          setData(result as ExtendedSales);
         }
       } catch (err) {
         console.error('Sales analytics error:', err);
@@ -343,6 +352,8 @@ export default function SalesAnalyticsScreen() {
     setReloadKey((value) => value + 1);
   };
 
+  const topClients = [...(data?.top_clients ?? [])].sort((a,b) => Number(b.total_sales) - Number(a.total_sales));
+  const maxClientSales = Math.max(1, ...topClients.map(c => Number(c.total_sales)));
   const products = [...(data?.products || [])].sort(
     (a, b) =>
       ranking === 'quantity'
@@ -383,8 +394,8 @@ export default function SalesAnalyticsScreen() {
     const key = grouping === 'month' ? item.date.slice(0,7) : grouping === 'week' ? formatDate(date) : item.date;
     if (!acc[key]) acc[key] = {date: item.date, end: item.date, orders_count: 0, total_sales: 0};
     acc[key].end = item.date;
-    acc[key].orders_count += item.orders_count;
-    acc[key].total_sales += item.total_sales;
+    acc[key].orders_count += Number(item.orders_count);
+    acc[key].total_sales += Number(item.total_sales);
     return acc;
   }, {}));
   const selectedItem =
@@ -585,6 +596,8 @@ export default function SalesAnalyticsScreen() {
                 {formatMoney(data.summary.total_sales)}
               </Text>
 
+              <View style={styles.salesDetail}><Text style={styles.mainCardCaption}>Стоимость без скидок</Text><Text style={styles.mainCardPrevious}>{formatMoney(data.summary.gross_sales)}</Text></View>
+              <View style={styles.salesDetail}><Text style={styles.mainCardCaption}>Предоставленные скидки</Text><Text style={styles.mainCardPrevious}>{formatMoney(data.summary.total_discounts)}</Text></View>
               <View style={styles.mainCardBottom}>
                 <Text style={styles.mainCardCaption}>
                   Предыдущий период
@@ -688,6 +701,21 @@ export default function SalesAnalyticsScreen() {
               </View>
             </View>
 
+            {data.order_statuses && <View style={styles.section}>
+              <Text style={styles.sectionTitle}>Статистика заказов</Text>
+              <Text style={styles.sectionSubtitle}>За выбранный период</Text>
+              <View style={styles.statusRow}>
+                {([
+                  ['Завершённые', data.order_statuses.completed_count, 'checkmark-circle-outline', COLORS.black],
+                  ['Текущие', data.order_statuses.active_count, 'time-outline', COLORS.black],
+                  ['Отменённые', data.order_statuses.cancelled_count, 'close-circle-outline', COLORS.red],
+                ] as const).map(([label,count,icon,color]) => <View key={label} style={styles.statusCard}>
+                  <Ionicons name={icon} size={26} color={color}/>
+                  <Text style={[styles.metricValue,{color}]}>{formatNumber(count)}</Text>
+                  <Text style={styles.statusLabel}>{label}</Text>
+                </View>)}
+              </View>
+            </View>}
             {/* Динамика продаж */}
 
             <View style={styles.section}>
@@ -1023,12 +1051,27 @@ export default function SalesAnalyticsScreen() {
               </View>
             </View>
 
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>Лучшие клиенты</Text>
+              <Text style={styles.sectionSubtitle}>По сумме завершённых заказов</Text>
+              {topClients.length === 0 ? <Text style={styles.emptyText}>За этот период нет завершённых заказов клиентов</Text> : (showAllClients ? topClients : topClients.slice(0,3)).map(client => (
+                <Pressable key={client.client_id} style={styles.clientCard} onPress={() => router.push({pathname:'/client-details',params:{id:client.client_id}})}>
+                  <View style={styles.clientRow}>
+                    <View style={styles.clientIcon}><Ionicons name="person-outline" size={23} color={COLORS.gray}/></View>
+                    <View style={styles.productInfo}><Text style={styles.productName}>{client.client_name}</Text><Text style={styles.productCaption}>{formatNumber(client.orders_count)} зак.</Text></View>
+                    <Text style={styles.productValue}>{formatMoney(client.total_sales)}</Text>
+                  </View>
+                  <View style={[styles.progressTrack,{backgroundColor:'#E3E3E3'}]}><View style={[styles.progressFill,{backgroundColor:'#555555',width:`${Math.max(0,Number(client.total_sales)/maxClientSales*100)}%`}]}/></View>
+                </Pressable>
+              ))}
+              {topClients.length > 3 && <Pressable style={styles.clientMore} onPress={() => setShowAllClients(v => !v)}><Text style={{color:COLORS.blue,fontSize:13,fontWeight:'600'}}>{showAllClients ? 'Свернуть' : `Показать всех (${topClients.length})`}</Text><Ionicons name={showAllClients ? 'chevron-up' : 'chevron-down'} size={16} color={COLORS.blue}/></Pressable>}
+            </View>
             {/* Товары с низким спросом */}
 
             {leastPopular.length > 0 && (
               <View style={styles.section}>
                 <Text style={styles.sectionTitle}>
-                  Товары с низким спросом
+                  Наименее продаваемые товары
                 </Text>
 
                 <Text style={styles.sectionSubtitle}>
@@ -1215,6 +1258,14 @@ export default function SalesAnalyticsScreen() {
 }
 
 const styles = StyleSheet.create({
+  salesDetail: {flexDirection:'row',justifyContent:'space-between',alignItems:'center',marginBottom:12,gap:8},
+  statusRow: {flexDirection:'row',gap:8},
+  statusCard: {flex:1,backgroundColor:COLORS.lightGray,borderRadius:16,paddingVertical:16,paddingHorizontal:3,alignItems:'center',justifyContent:'center',gap:8},
+  statusLabel: {fontSize:10,color:COLORS.gray,textAlign:'center'},
+  clientCard: {backgroundColor:COLORS.lightGray,borderRadius:16,padding:14,marginBottom:8},
+  clientRow: {flexDirection:'row',alignItems:'center',gap:10},
+  clientIcon: {width:42,height:42,borderRadius:12,backgroundColor:'#E8E8E8',alignItems:'center',justifyContent:'center'},
+  clientMore: {flexDirection:'row',alignItems:'center',justifyContent:'center',gap:6,paddingVertical:12},
   selectionInfo: {marginBottom: 14, gap: 3},
   
   scrollTrack: {height: 3, backgroundColor: COLORS.lightGray, borderRadius: 3, marginTop: 12},

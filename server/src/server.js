@@ -5716,17 +5716,15 @@ app.get('/analytics/financial', authMiddleware, async (req, res) => {
     );
 
 
-    // 8. Прогноз поступлений текущего месяца
+        // 8. Ожидаемые поступления текущего месяца
 
-    const forecastResult = await db.query(
+    const expectedMonthlyResult = await db.query(
       `
       ${financialCTE},
 
       local_date AS (
         SELECT
-          (
-            NOW() AT TIME ZONE 'Asia/Almaty'
-          )::date AS today
+          (NOW() AT TIME ZONE 'Asia/Almaty')::date AS today
       ),
 
       month_info AS (
@@ -5750,9 +5748,23 @@ app.get('/analytics/financial', authMiddleware, async (req, res) => {
       month_income AS (
         SELECT
           COALESCE(
+            SUM(f.amount) FILTER (
+              WHERE f.type = 'PAYMENT'
+            ),
+            0
+          ) AS received_amount,
+
+          COALESCE(
+            SUM(-f.amount) FILTER (
+              WHERE f.type = 'REFUND'
+            ),
+            0
+          ) AS refunded_amount,
+
+          COALESCE(
             SUM(f.amount),
             0
-          ) AS income
+          ) AS net_income
 
         FROM financial_events f
 
@@ -5760,42 +5772,146 @@ app.get('/analytics/financial', authMiddleware, async (req, res) => {
 
         WHERE f.operation_day
           BETWEEN m.month_start AND m.today
+      ),
+
+      order_finances AS (
+        SELECT
+          order_id,
+          SUM(amount) AS net_paid
+
+        FROM financial_events
+
+        GROUP BY order_id
+      ),
+
+      order_balances AS (
+        SELECT
+          o.id,
+
+          o.status,
+
+          o.order_date::date AS order_day,
+
+          GREATEST(
+            o.total - COALESCE(f.net_paid, 0),
+            0
+          ) AS remaining_amount
+
+        FROM orders o
+
+        LEFT JOIN order_finances f
+          ON f.order_id = o.id
+
+        WHERE o.user_id = $1
+
+          AND o.status IN (
+            'ACCEPTED',
+            'IN_PROGRESS',
+            'AWAITING_PICKUP',
+            'COMPLETED'
+          )
+      ),
+
+      expected AS (
+        SELECT
+          COALESCE(
+            SUM(b.remaining_amount) FILTER (
+              WHERE b.order_day
+                BETWEEN m.month_start AND m.month_end
+            ),
+            0
+          ) AS expected_amount,
+
+          COUNT(*) FILTER (
+            WHERE b.order_day
+              BETWEEN m.month_start AND m.month_end
+              AND b.remaining_amount > 0
+          )::int AS expected_orders_count,
+
+          COALESCE(
+            SUM(b.remaining_amount) FILTER (
+              WHERE b.order_day < m.month_start
+            ),
+            0
+          ) AS previous_months_debt,
+
+          COUNT(*) FILTER (
+            WHERE b.order_day < m.month_start
+              AND b.remaining_amount > 0
+          )::int AS previous_months_debt_count,
+
+          COALESCE(
+            SUM(b.remaining_amount) FILTER (
+              WHERE b.order_day > m.month_end
+            ),
+            0
+          ) AS future_months_outstanding,
+
+          COALESCE(
+            SUM(b.remaining_amount) FILTER (
+              WHERE b.order_day IS NULL
+            ),
+            0
+          ) AS undated_outstanding
+
+        FROM order_balances b
+
+        CROSS JOIN month_info m
       )
 
       SELECT
-        i.income::float
-          AS current_month_income,
+        TO_CHAR(
+          m.month_start,
+          'YYYY-MM'
+        ) AS month,
+
+        TO_CHAR(
+          m.month_start,
+          'YYYY-MM-DD'
+        ) AS start_date,
+
+        TO_CHAR(
+          m.month_end,
+          'YYYY-MM-DD'
+        ) AS end_date,
+
+        i.received_amount::float
+          AS received_amount,
+
+        i.refunded_amount::float
+          AS refunded_amount,
+
+        i.net_income::float
+          AS net_income,
+
+        e.expected_amount::float
+          AS expected_amount,
+
+        e.expected_orders_count,
 
         (
-          m.today - m.month_start + 1
-        )::int AS elapsed_days,
+          i.net_income + e.expected_amount
+        )::float AS expected_total,
 
-        (
-          m.month_end - m.month_start + 1
-        )::int AS total_days,
+        e.previous_months_debt::float
+          AS previous_months_debt,
 
-        ROUND(
-          i.income /
-          (m.today - m.month_start + 1),
-          2
-        )::float AS average_daily_income,
+        e.previous_months_debt_count,
 
-        ROUND(
-          i.income /
-          (m.today - m.month_start + 1)
-          *
-          (m.month_end - m.month_start + 1),
-          2
-        )::float AS predicted_income
+        e.future_months_outstanding::float
+          AS future_months_outstanding,
+
+        e.undated_outstanding::float
+          AS undated_outstanding
 
       FROM month_info m
 
       CROSS JOIN month_income i
+
+      CROSS JOIN expected e
       `,
       [userId]
     );
-
-
     // 9. Формируем итоговые показатели
 
     const summary =
@@ -5896,10 +6012,10 @@ app.get('/analytics/financial', authMiddleware, async (req, res) => {
       best_month:
         bestMonthResult.rows[0] || null,
 
-      forecast: {
-        ...forecastResult.rows[0],
+            expected_monthly: {
+        ...expectedMonthlyResult.rows[0],
 
-        method: 'LINEAR_EXTRAPOLATION'
+        method: 'EXISTING_ORDERS'
       }
     });
 
@@ -6163,12 +6279,12 @@ app.get('/analytics/sales', authMiddleware, async (req, res) => {
         c.is_active
 
       ORDER BY
-        orders_count DESC,
-        total_sales DESC,
-        c.name ASC,
-        c.id ASC
+  total_sales DESC,
+  orders_count DESC,
+  c.name ASC,
+  c.id ASC
 
-      LIMIT 10
+LIMIT 10
       `,
       params
     );
@@ -7723,6 +7839,10 @@ async function getUserAccounts(
               OR ph.new_data->>'account_id' = a.id::text
             )
         )
+        OR EXISTS (
+          SELECT 1 FROM refund_history rh WHERE rh.user_id = a.user_id
+          AND (rh.old_data->>'account_id' = a.id::text OR rh.new_data->>'account_id' = a.id::text)
+        )
       ) AS has_history
 
     FROM accounts a
@@ -9228,6 +9348,69 @@ app.post('/orders/:id/refunds', authMiddleware, async (req, res) => {
 });
 
 
+// Исправление ошибочных возвратов с аудитом
+async function correctRefund(req, res, deleting) {
+  const userId = req.user.id;
+  const body = req.body ?? {};
+  try {
+    const reason = validateFinanceReason(body.reason);
+    if (deleting && body.confirm !== true) {
+      throw financeError('Подтвердите удаление возврата', 409, 'REFUND_DELETE_CONFIRMATION_REQUIRED');
+    }
+    const result = await runFinanceTransaction(userId, async db => {
+      const found = await db.query(`SELECT * FROM account_transactions
+        WHERE id = $1 AND user_id = $2 AND type = 'REFUND' FOR UPDATE`, [req.params.id, userId]);
+      const old = found.rows[0];
+      if (!old) throw financeError('Возврат не найден', 404);
+      const order = await lockFinanceOrder(db, userId, old.order_id);
+      if (order.status === 'DRAFT') throw financeError('Нельзя исправлять возврат по черновику', 409);
+      const previous = Math.abs(Number(old.amount));
+      const amount = deleting ? 0 : body.amount === undefined ? previous : validateFinanceAmount(body.amount);
+      const target = deleting ? old.account_id : body.account_id === undefined ? old.account_id : body.account_id;
+      if (typeof target !== 'string' || !target.trim()) throw financeError('Выберите счёт');
+      const accountId = target.toLowerCase();
+      const date = deleting || body.operation_date === undefined ? old.operation_date : validateFinanceDate(body.operation_date);
+      const summary = await getOrderPaymentSummary(db, userId, order.id);
+      validateOrderNetPayment(order, summary.netPaidAmount + previous - amount);
+      const deltas = new Map([[old.account_id, previous]]);
+      if (!deleting) deltas.set(accountId, (deltas.get(accountId) || 0) - amount);
+      for (const [account, delta] of [...deltas.entries()].sort()) {
+        if (delta !== 0) {
+          await requireActiveFinanceAccount(db, userId, account);
+          await validateAccountBalanceChange(db, userId, account, delta);
+        } else await lockFinanceAccount(db, userId, account);
+      }
+      let updated = null;
+      if (deleting) {
+        await db.query('DELETE FROM account_transactions WHERE id = $1 AND user_id = $2', [old.id, userId]);
+      } else {
+        const changed = await db.query(`UPDATE account_transactions SET account_id = $1, amount = $2, operation_date = $3
+          WHERE id = $4 AND user_id = $5 RETURNING *`, [accountId, -amount, date, old.id, userId]);
+        updated = changed.rows[0];
+      }
+      await db.query(`INSERT INTO refund_history (user_id, order_id, refund_id, action, old_data, new_data, reason)
+        VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7)`, [userId, order.id, old.id, deleting ? 'DELETE' : 'UPDATE', JSON.stringify(old), updated ? JSON.stringify(updated) : null, reason]);
+      const next = await getOrderPaymentSummary(db, userId, order.id);
+      return {transaction: updated, refund_id: old.id, received_amount: next.receivedAmount,
+        refunded_amount: next.refundedAmount, paid_amount: next.netPaidAmount,
+        remaining_amount: order.status === 'CANCELLED' ? 0 : Number(Math.max(0, Number(order.total) - next.netPaidAmount).toFixed(2)),
+        history_preserved: true, order_status_preserved: true,
+        message: deleting ? 'Возврат удалён' : 'Возврат изменён'};
+    }, getIdempotencyOptions(req, 200));
+    return res.json(result);
+  } catch (error) { return handleFinanceError(res, error); }
+}
+app.patch('/refunds/:id', authMiddleware, (req,res) => correctRefund(req,res,false));
+app.delete('/refunds/:id', authMiddleware, (req,res) => correctRefund(req,res,true));
+app.get('/orders/:id/refund-history', authMiddleware, async (req,res) => {
+  try {
+    const order = await pool.query('SELECT id FROM orders WHERE id = $1 AND user_id = $2', [req.params.id,req.user.id]);
+    if (!order.rows.length) throw financeError('Заказ не найден',404);
+    const result = await pool.query(`SELECT * FROM refund_history WHERE order_id = $1 AND user_id = $2 ORDER BY created_at DESC,id DESC`, [req.params.id,req.user.id]);
+    return res.json(result.rows);
+  } catch (error) { return handleFinanceError(res,error); }
+});
+
 // ==========================================
 // ACCOUNT TRANSFERS
 // ==========================================
@@ -9587,25 +9770,37 @@ app.post('/accounts/:id/adjustments', authMiddleware, async (req, res) => {
 app.get('/accounts/:id/transactions', authMiddleware, async (req, res) => {
   const userId = req.user.id;
   const { id } = req.params;
-
+  let db;
   try {
-    const accounts = await getUserAccounts(
-      pool,
-      userId,
-      id
-    );
-
-    if (!accounts.length) {
-      throw financeError(
-        'Счёт не найден',
-        404
-      );
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const validDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && v.slice(0,4) !== '0000' && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0,10) === v;
+    const today = new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+    const part = t => today.find(p => p.type === t).value;
+    const year = Number(part('year')), month = Number(part('month'));
+    const startDate = req.query.start_date ?? `${part('year')}-${part('month')}-01`;
+    const endDate = req.query.end_date ?? `${part('year')}-${part('month')}-${new Date(Date.UTC(year,month,0)).getUTCDate()}`;
+    const direction = req.query.direction ?? 'all';
+    const limitRaw = req.query.limit ?? '30';
+    if (!uuid.test(id) || !validDate(startDate) || !validDate(endDate) || startDate > endDate || !['all','in','out'].includes(direction) || typeof limitRaw !== 'string' || !/^\d{1,3}$/.test(limitRaw) || Number(limitRaw)<1 || Number(limitRaw)>100) {
+      throw financeError('Некорректные параметры истории', 400);
     }
-
+    const limit = Number(limitRaw);
+    let cursor = null;
+    if (req.query.cursor !== undefined) {
+      try {
+        if (typeof req.query.cursor !== 'string' || req.query.cursor.length > 2048) throw Error();
+        cursor = JSON.parse(Buffer.from(req.query.cursor,'base64url').toString('utf8'));
+        if (!cursor || cursor.account !== id || cursor.start !== startDate || cursor.end !== endDate || cursor.direction !== direction || !uuid.test(cursor.id) || !['PAYMENT','TRANSFER','REFUND','INITIAL_BALANCE','ADJUSTMENT'].includes(cursor.type) || ![cursor.date,cursor.created].every(v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(v) && Number.isFinite(Date.parse(v)))) throw Error();
+      } catch { throw financeError('Некорректный курсор истории',400); }
+    }
+    db = await pool.connect();
+    await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const accounts = await getUserAccounts(db,userId,id);
+    if (!accounts.length) throw financeError('Счёт не найден',404);
     const account = accounts[0];
+    const result = await db.query(`
+      WITH operations AS (
 
-    const result = await pool.query(
-      `
       SELECT
         p.id,
 
@@ -9640,6 +9835,8 @@ app.get('/accounts/:id/transactions', authMiddleware, async (req, res) => {
 
       WHERE p.account_id = $1
         AND o.user_id = $2
+        AND p.payment_date >= $3::date::timestamp AT TIME ZONE 'Asia/Almaty'
+        AND p.payment_date < ($4::date + 1)::timestamp AT TIME ZONE 'Asia/Almaty'
 
       UNION ALL
 
@@ -9707,6 +9904,8 @@ app.get('/accounts/:id/transactions', authMiddleware, async (req, res) => {
         AND c.user_id = at.user_id
 
       WHERE at.user_id = $2
+        AND at.operation_date >= $3::date::timestamp AT TIME ZONE 'Asia/Almaty'
+        AND at.operation_date < ($4::date + 1)::timestamp AT TIME ZONE 'Asia/Almaty'
 
         AND (
           at.account_id = $1
@@ -9717,25 +9916,34 @@ app.get('/accounts/:id/transactions', authMiddleware, async (req, res) => {
           )
         )
 
-      ORDER BY
-        operation_date DESC,
-        created_at DESC,
-        id DESC
-      `,
-      [id, userId]
-    );
 
-    return res.json({
-      account,
-
-      balance: Number(account.balance),
-
-      transactions: result.rows
-    });
-
-  } catch (error) {
-    return handleFinanceError(res, error);
-  }
+      ), totals AS (
+        SELECT COALESCE(SUM(amount) FILTER (WHERE amount > 0),0) AS incoming,
+               COALESCE(SUM(-amount) FILTER (WHERE amount < 0),0) AS outgoing
+        FROM operations
+      ), page AS (
+        SELECT operations.*,
+          to_char(operation_date AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_date,
+          to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created
+        FROM operations
+        WHERE ($5 = 'all' OR ($5 = 'in' AND amount > 0) OR ($5 = 'out' AND amount < 0))
+          AND ($6::timestamptz IS NULL OR (operation_date,created_at,id,type) < ($6::timestamptz,$7::timestamptz,$8::uuid,$9::text))
+        ORDER BY operation_date DESC,created_at DESC,id DESC,type DESC
+        LIMIT $10
+      )
+      SELECT totals.*, COALESCE((SELECT json_agg(page ORDER BY operation_date DESC,created_at DESC,id DESC,type DESC) FROM page),'[]'::json) AS transactions FROM totals
+    `,[id,userId,startDate,endDate,direction,cursor?.date ?? null,cursor?.created ?? null,cursor?.id ?? null,cursor?.type ?? null,limit+1]);
+    const row = result.rows[0];
+    const hasMore = row.transactions.length > limit;
+    const page = row.transactions.slice(0,limit);
+    const last = page[page.length-1];
+    const nextCursor = hasMore ? Buffer.from(JSON.stringify({account:id,start:startDate,end:endDate,direction,id:last.id,type:last.type,date:last.cursor_date,created:last.cursor_created})).toString('base64url') : null;
+    await db.query('COMMIT');
+    return res.json({account,balance:Number(account.balance),start_date:startDate,end_date:endDate,incoming:row.incoming,outgoing:row.outgoing,has_more:hasMore,next_cursor:nextCursor,transactions:page.map(({cursor_date,cursor_created,...t})=>t)});
+  } catch(error) {
+    if (db) await db.query('ROLLBACK').catch(console.error);
+    return handleFinanceError(res,error);
+  } finally { if (db) db.release(); }
 });
 
 app.patch('/me', authMiddleware, async (req, res) => {
@@ -11392,7 +11600,7 @@ app.post('/login', async (req, res) => {
   } catch (error) {
     console.error(error);
 
-    res.status(500).jsgiton({
+    res.status(500).json({
       message: 'Login failed'
     });
   }

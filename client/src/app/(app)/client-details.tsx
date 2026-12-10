@@ -5,11 +5,10 @@ import {
   useFocusEffect,
 } from 'expo-router';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   ActivityIndicator,
-  Alert,
   Keyboard,
   Modal,
   Platform,
@@ -22,6 +21,7 @@ import {
 } from 'react-native';
 
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { ApiError } from '@/services/api';
 import { useAuth } from '@/context/AuthContext';
 
 import {
@@ -35,6 +35,15 @@ import {
 
 import type { ClientAddress } from '@/types/client';
 import { Ionicons } from '@expo/vector-icons';
+
+function normalizePhone(value: string) {
+  const digits = value.replace(/\D/g, '');
+  return digits.length === 11 && digits.startsWith('8') ? '7' + digits.slice(1) : digits;
+}
+function formatPhone(value: string) {
+  const d = normalizePhone(value);
+  return d.length === 11 && d.startsWith('7') ? `+7 ${d.slice(1,4)} ${d.slice(4,7)} ${d.slice(7,9)} ${d.slice(9)}` : value;
+}
 
 export default function ClientDetailsScreen() {
   const { token } = useAuth();
@@ -54,6 +63,10 @@ export default function ClientDetailsScreen() {
   const [addressText, setAddressText] = useState('');
   const [savingAddress, setSavingAddress] = useState(false);
   const [deletingAddress, setDeletingAddress] = useState<string | null>(null);
+  const lock = useRef(false);
+  const [notice, setNotice] = useState<'duplicate' | 'discard' | 'addressMenu' | 'delete' | null>(null);
+  const [message, setMessage] = useState('');
+  const [selectedAddress, setSelectedAddress] = useState<ClientAddress | null>(null);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
 
   useEffect(() => {
@@ -102,135 +115,87 @@ export default function ClientDetailsScreen() {
   );
 
   const openEditModal = () => {
-    if (!data) return;
-
+    if (!data || lock.current) return;
     setClientName(data.client.name);
-    setClientPhone(data.client.phone || '');
-    setKeyboardHeight(0);
+    setClientPhone(formatPhone(data.client.phone || ''));
+    setMessage(''); setNotice(null); setKeyboardHeight(0);
     setEditingClient(true);
   };
-
+  const closeSheet = () => {
+    Keyboard.dismiss(); setNotice(null); setMessage('');
+    setEditingClient(false); setAddressModal(false);
+  };
   const closeEditModal = () => {
-    if (savingClient) return;
-
-    Keyboard.dismiss();
-    setEditingClient(false);
-    setKeyboardHeight(0);
+    if (lock.current) return;
+    if (notice) { setNotice(null); return; }
+    if (data && (clientName.trim() !== data.client.name.trim() || normalizePhone(clientPhone) !== normalizePhone(data.client.phone || ''))) {
+      Keyboard.dismiss(); setNotice('discard');
+    } else closeSheet();
   };
-
-  const saveClient = async () => {
-    if (!token || !data) return;
-
-    if (!clientName.trim()) {
-      Alert.alert('Ошибка', 'Введите имя клиента');
-      return;
+  const saveClient = async (allowDuplicate = false) => {
+    if (!token || !data || lock.current) return;
+    const name = clientName.trim(), phone = normalizePhone(clientPhone);
+    if (!name) { setMessage('Введите имя клиента'); return; }
+    if (!/^\+?[\d\s()-]+$/.test(clientPhone.trim()) || phone.length < 7 || phone.length > 15) {
+      setMessage('Введите корректный номер телефона (от 7 до 15 цифр)'); return;
     }
-
+    if (name === data.client.name.trim() && phone === normalizePhone(data.client.phone || '')) { closeSheet(); return; }
+    lock.current = true; setSavingClient(true); setMessage('');
     try {
-      setSavingClient(true);
-
-      const updatedClient = await updateClient(
-        token,
-        data.client.id,
-        {
-          name: clientName.trim(),
-          phone: clientPhone.trim() || undefined,
-        }
-      );
-
-      setData((currentData) => {
-        if (!currentData) return currentData;
-
-        return {
-          ...currentData,
-          client: updatedClient,
-        };
-      });
-
-      Keyboard.dismiss();
-      setEditingClient(false);
-      setKeyboardHeight(0);
+      const updatedClient = await updateClient(token, data.client.id, { name, phone, allow_duplicate: allowDuplicate });
+      setData(current => current ? { ...current, client: updatedClient } : current);
+      closeSheet();
     } catch (error) {
-      console.error('Failed to update client:', error);
-
-      Alert.alert(
-        'Ошибка',
-        'Не удалось изменить данные клиента'
-      );
-    } finally {
-      setSavingClient(false);
-    }
+      if (error instanceof ApiError && error.code === 'DUPLICATE_CLIENT_PHONE' && !allowDuplicate) {
+        Keyboard.dismiss(); setNotice('duplicate');
+      } else setMessage(error instanceof Error ? error.message : 'Не удалось изменить данные клиента');
+    } finally { lock.current = false; setSavingClient(false); }
   };
-
   const openAddressModal = (address?: ClientAddress) => {
-    setEditingAddress(address ?? null);
-    setAddressLabel(address?.label ?? '');
-    setAddressText(address?.address ?? '');
-    setKeyboardHeight(0);
-    setAddressModal(true);
+    if (lock.current) return;
+    setEditingAddress(address ?? null); setAddressLabel(address?.label ?? ''); setAddressText(address?.address ?? '');
+    setMessage(''); setNotice(null); setKeyboardHeight(0); setAddressModal(true);
   };
-
   const closeAddressModal = () => {
-    if (savingAddress) return;
-    Keyboard.dismiss();
-    setAddressModal(false);
-    setKeyboardHeight(0);
+    if (lock.current) return;
+    if (notice === 'discard') { setNotice(null); return; }
+    if (notice) { closeSheet(); return; }
+    if (addressLabel.trim() !== (editingAddress?.label ?? '').trim() || addressText.trim() !== (editingAddress?.address ?? '').trim()) {
+      Keyboard.dismiss(); setNotice('discard');
+    } else closeSheet();
   };
-
   const saveAddress = async () => {
-    if (!token || !id || savingAddress) return;
-    if (!addressText.trim()) {
-      Alert.alert('Ошибка', 'Введите адрес');
-      return;
-    }
-    setSavingAddress(true);
+    if (!token || !id || lock.current) return;
+    if (!addressText.trim()) { setMessage('Введите адрес'); return; }
+    lock.current = true; setSavingAddress(true); setMessage('');
     try {
       const payload = { label: addressLabel.trim() || null, address: addressText.trim() };
-      const saved = editingAddress
-        ? await updateClientAddress(token, id, editingAddress.id, payload)
-        : await createClientAddress(token, id, payload);
+      const saved = editingAddress ? await updateClientAddress(token, id, editingAddress.id, payload) : await createClientAddress(token, id, payload);
       setData(current => {
         if (!current) return current;
         const previous = current.addresses ?? [];
-        const addresses = editingAddress
-          ? previous.map(a => a.id === saved.id ? saved : a)
-          : [...previous, saved];
-        addresses.sort((a, b) => {
-          const used = (b.last_used_at ? Date.parse(b.last_used_at) : 0) - (a.last_used_at ? Date.parse(a.last_used_at) : 0);
-          return used || Date.parse(b.created_at) - Date.parse(a.created_at);
-        });
+        const addresses = editingAddress ? previous.map(a => a.id === saved.id ? saved : a) : [...previous, saved];
+        addresses.sort((a,b) => (Date.parse(b.last_used_at || '') || 0) - (Date.parse(a.last_used_at || '') || 0) || Date.parse(b.created_at) - Date.parse(a.created_at));
         return { ...current, addresses, latest_address: addresses[0]?.address ?? null };
       });
-      Keyboard.dismiss();
-      setAddressModal(false);
-      setKeyboardHeight(0);
-    } catch (error) {
-      Alert.alert('Ошибка', error instanceof Error ? error.message : 'Не удалось сохранить адрес');
-    } finally {
-      setSavingAddress(false);
-    }
+      closeSheet();
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Не удалось сохранить адрес'); }
+    finally { lock.current = false; setSavingAddress(false); }
   };
-
-  const confirmDeleteAddress = (address: ClientAddress) => {
-    if (!token || !id || deletingAddress) return;
-    Alert.alert('Удалить адрес?', 'Адрес исчезнет из списка клиента. Адреса в существующих заказах сохранятся.', [
-      { text: 'Отмена', style: 'cancel' },
-      { text: 'Удалить', style: 'destructive', onPress: async () => {
-        setDeletingAddress(address.id);
-        try {
-          await deleteClientAddress(token, id, address.id);
-          setData(current => {
-            if (!current) return current;
-            const addresses = (current.addresses ?? []).filter(a => a.id !== address.id);
-            return { ...current, addresses, latest_address: addresses[0]?.address ?? null };
-          });
-        } catch (error) {
-          Alert.alert('Ошибка', error instanceof Error ? error.message : 'Не удалось удалить адрес');
-        } finally {
-          setDeletingAddress(null);
-        }
-      } },
-    ]);
+  const deleteAddress = async () => {
+    if (!token || !id || !selectedAddress || lock.current) return;
+    const address = selectedAddress;
+    lock.current = true; setDeletingAddress(address.id); setMessage('');
+    try {
+      await deleteClientAddress(token, id, address.id);
+      setData(current => {
+        if (!current) return current;
+        const addresses = (current.addresses ?? []).filter(a => a.id !== address.id);
+        return { ...current, addresses, latest_address: addresses[0]?.address ?? null };
+      });
+      closeSheet();
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Не удалось удалить адрес'); }
+    finally { lock.current = false; setDeletingAddress(null); }
   };
 
   if (loading) {
@@ -284,7 +249,7 @@ export default function ClientDetailsScreen() {
           <Text style={styles.title}>{client.name}</Text>
 
           {client.phone && (
-            <Text style={styles.phone}>{client.phone}</Text>
+            <Text style={styles.phone}>{formatPhone(client.phone)}</Text>
           )}
         </View>
 
@@ -303,11 +268,7 @@ export default function ClientDetailsScreen() {
           ) : addresses.map(address => (
             <Pressable key={address.id} style={styles.addressRow}
               disabled={!!deletingAddress}
-              onPress={() => Alert.alert(address.label || 'Адрес', address.address, [
-                { text: 'Изменить', onPress: () => openAddressModal(address) },
-                { text: 'Удалить', style: 'destructive', onPress: () => confirmDeleteAddress(address) },
-                { text: 'Отмена', style: 'cancel' },
-              ])}>
+              onPress={() => { if (lock.current) return; setSelectedAddress(address); setMessage(''); setNotice('addressMenu'); setAddressModal(true); }}>
               <View style={styles.addressIcon}>
                 <Ionicons name={/дом|home/i.test(address.label || '') ? 'home-outline' : 'location-outline'} size={21} color="#666666" />
               </View>
@@ -383,12 +344,26 @@ export default function ClientDetailsScreen() {
 
       {/* EDIT CLIENT BOTTOM SHEET */}
 
-      <Modal
-        visible={editingClient}
-        transparent
-        animationType="slide"
-        onRequestClose={closeEditModal}
-      >
+      <Modal visible={editingClient || addressModal} transparent animationType="slide" onRequestClose={editingClient ? closeEditModal : closeAddressModal}>
+        {notice ? (
+          <View style={styles.noticeOverlay}>
+            <View style={styles.noticeCard}>
+              <Text style={styles.sheetTitle}>{notice === 'duplicate' ? 'Клиент уже существует' : notice === 'discard' ? 'Несохранённые изменения' : notice === 'delete' ? 'Удалить адрес?' : selectedAddress?.label || 'Адрес'}</Text>
+              <Text style={styles.noticeText}>{notice === 'duplicate' ? 'Клиент с таким номером телефона уже существует. Сохранить изменения всё равно?' : notice === 'discard' ? 'Выйти без сохранения изменений?' : notice === 'delete' ? 'Адрес исчезнет из списка клиента. Адреса в существующих заказах сохранятся.' : selectedAddress?.address}</Text>
+              {!!message && <Text style={styles.inlineError}>{message}</Text>}
+              {notice === 'addressMenu' ? <>
+                <Pressable style={styles.noticeButton} onPress={() => openAddressModal(selectedAddress ?? undefined)}><Text>Изменить</Text></Pressable>
+                <Pressable style={styles.noticeButton} onPress={() => setNotice('delete')}><Text style={{color:'#D8444C'}}>Удалить</Text></Pressable>
+              </> : null}
+              <View style={styles.sheetActions}>
+                <Pressable disabled={savingClient || !!deletingAddress} style={styles.cancelButton} onPress={() => { setMessage(''); if (notice === 'addressMenu' || notice === 'delete') closeSheet(); else setNotice(null); }}><Text style={styles.cancelButtonText}>Отмена</Text></Pressable>
+                {notice !== 'addressMenu' && <Pressable disabled={savingClient || !!deletingAddress} style={[styles.saveButton, {backgroundColor: notice === 'duplicate' ? '#4287ED' : '#D8444C'}]} onPress={() => { if (notice === 'duplicate') void saveClient(true); else if (notice === 'delete') void deleteAddress(); else closeSheet(); }}>
+                  {savingClient || deletingAddress ? <ActivityIndicator color="#FFF" /> : <Text style={styles.saveButtonText}>{notice === 'duplicate' ? 'Сохранить' : notice === 'delete' ? 'Удалить' : 'Не сохранять'}</Text>}
+                </Pressable>}
+              </View>
+            </View>
+          </View>
+        ) : editingClient ? (
         <View style={styles.bottomSheetOverlay}>
           <Pressable
             style={styles.bottomSheetBackdrop}
@@ -457,6 +432,7 @@ export default function ClientDetailsScreen() {
                 editable={!savingClient}
               />
 
+              {!!message && <Text style={styles.inlineError}>{message}</Text>}
               <View style={styles.sheetActions}>
                 <Pressable
                   style={styles.cancelButton}
@@ -491,8 +467,7 @@ export default function ClientDetailsScreen() {
             </ScrollView>
           </View>
         </View>
-      </Modal>
-      <Modal visible={addressModal} transparent animationType="slide" onRequestClose={closeAddressModal}>
+        ) : (
         <View style={styles.bottomSheetOverlay}>
           <Pressable style={styles.bottomSheetBackdrop} onPress={closeAddressModal} disabled={savingAddress} />
           <View style={styles.bottomSheet}>
@@ -508,6 +483,7 @@ export default function ClientDetailsScreen() {
               <TextInput style={styles.input} value={addressLabel} onChangeText={setAddressLabel} placeholder="Дом, работа" placeholderTextColor="#999999" editable={!savingAddress} />
               <Text style={styles.inputLabel}>АДРЕС</Text>
               <TextInput style={[styles.input, styles.addressInput]} value={addressText} onChangeText={setAddressText} placeholder="Улица, дом, квартира" placeholderTextColor="#999999" multiline editable={!savingAddress} />
+              {!!message && <Text style={styles.inlineError}>{message}</Text>}
               <View style={styles.sheetActions}>
                 <Pressable style={styles.cancelButton} onPress={closeAddressModal} disabled={savingAddress}><Text style={styles.cancelButtonText}>Отмена</Text></Pressable>
                 <Pressable style={[styles.saveButton, (savingAddress || !addressText.trim()) && styles.buttonDisabled]} onPress={() => void saveAddress()} disabled={savingAddress || !addressText.trim()}>
@@ -517,6 +493,7 @@ export default function ClientDetailsScreen() {
             </ScrollView>
           </View>
         </View>
+        )}
       </Modal>
     </SafeAreaView>
   );
@@ -591,6 +568,11 @@ function getStatusTextStyle(status: string) {
 }
 
 const styles = StyleSheet.create({
+  noticeOverlay: {flex:1, backgroundColor:'rgba(0,0,0,0.35)', justifyContent:'center', alignItems:'center', padding:24},
+  noticeCard: {width:'100%', maxWidth:340, backgroundColor:'#FFF', borderRadius:22, padding:22, gap:12},
+  noticeText: {fontSize:14, lineHeight:21, color:'#777'},
+  noticeButton: {padding:14, backgroundColor:'#F7F7F7', borderRadius:12},
+  inlineError: {color:'#B83A3A', fontSize:13, marginBottom:10},
   monthHeading: { fontSize: 13, fontWeight: '500', color: '#888888', marginTop: 12, marginBottom: 12, marginLeft: 4 },
   timelineRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, marginBottom: 9 },
   timelineDate: { width: 34, alignItems: 'center', paddingTop: 10 },

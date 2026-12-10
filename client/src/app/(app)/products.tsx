@@ -1,4 +1,4 @@
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -16,11 +16,13 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { useFocusEffect } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import { productIcons, getProductIconIndex } from '../../assets/product-icons';
+import {
+  productIcons,
+  getProductIconIndex,
+} from '../../assets/product-icons';
 
 import { useAuth } from '@/context/AuthContext';
 import {
@@ -34,7 +36,9 @@ import {
 import { ApiError } from '@/services/api';
 import { Product } from '@/types/product';
 
-type CatalogProduct = Product & { has_orders?: boolean };
+type CatalogProduct = Product & {
+  has_orders?: boolean;
+};
 
 type SwipeProductProps = {
   product: CatalogProduct;
@@ -46,110 +50,258 @@ type SwipeProductProps = {
 const SWIPE_ACTION_WIDTH = 90;
 const SWIPE_TRIGGER = 115;
 
-function SwipeProduct({ product, archived, onEdit, onDelete }: SwipeProductProps) {
+function SwipeProduct({
+  product,
+  archived,
+  onEdit,
+  onDelete,
+}: SwipeProductProps) {
   const translation = useRef(new Animated.Value(0)).current;
   const currentOffset = useRef(0);
-  const callbacks = useRef({ onEdit, onDelete, product });
-  callbacks.current = { onEdit, onDelete, product };
-  const [direction, setDirection] = useState<'edit' | 'delete' | null>(null);
-  const [revealed, setRevealed] = useState<'edit' | 'delete' | null>(null);
-  const directionRef = useRef<'edit' | 'delete' | null>(null);
-  const maxDrag = Math.min(Dimensions.get('window').width * 0.7, 230);
 
-  const animateTo = useCallback((value: number, next: 'edit' | 'delete' | null) => {
-    currentOffset.current = value;
-    setRevealed(next);
-    Animated.spring(translation, {
-      toValue: value,
-      useNativeDriver: true,
-      damping: 22,
-      stiffness: 210,
-      mass: 0.8,
-    }).start();
-  }, [translation]);
+  const callbacks = useRef({
+    onEdit,
+    onDelete,
+    product,
+  });
 
-  const trigger = useCallback((action: 'edit' | 'delete') => {
-    animateTo(0, null);
-    if (action === 'edit') callbacks.current.onEdit(callbacks.current.product);
-    else if (!archived) callbacks.current.onDelete(callbacks.current.product);
-  }, [animateTo, archived]);
+  callbacks.current = {
+    onEdit,
+    onDelete,
+    product,
+  };
 
-  const panResponder = useMemo(() => PanResponder.create({
-    onMoveShouldSetPanResponder: (_, gesture) =>
-      (!archived || gesture.dx > 0 || currentOffset.current > 0) &&
-      Math.abs(gesture.dx) > 9 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.35,
-    onPanResponderGrant: () => {
-      translation.stopAnimation();
-      directionRef.current = null;
+  const [direction, setDirection] = useState<
+    'edit' | 'delete' | null
+  >(null);
+
+  const [revealed, setRevealed] = useState<
+    'edit' | 'delete' | null
+  >(null);
+
+  const directionRef = useRef<
+    'edit' | 'delete' | null
+  >(null);
+
+  const maxDrag = Math.min(
+    Dimensions.get('window').width * 0.7,
+    230
+  );
+
+  const animateTo = useCallback(
+    (value: number, next: 'edit' | 'delete' | null) => {
+      currentOffset.current = value;
+      setRevealed(next);
+
+      Animated.spring(translation, {
+        toValue: value,
+        useNativeDriver: true,
+        damping: 22,
+        stiffness: 210,
+        mass: 0.8,
+      }).start();
     },
-    onPanResponderMove: (_, gesture) => {
-      const next = Math.max(archived ? 0 : -maxDrag, Math.min(maxDrag, currentOffset.current + gesture.dx));
-      translation.setValue(next);
-      const nextDirection = next > 5 ? 'edit' : next < -5 ? 'delete' : null;
-      if (directionRef.current !== nextDirection) {
-        directionRef.current = nextDirection;
-        setDirection(nextDirection);
+    [translation]
+  );
+
+  const trigger = useCallback(
+    (action: 'edit' | 'delete') => {
+      animateTo(0, null);
+
+      if (action === 'edit') {
+        callbacks.current.onEdit(callbacks.current.product);
+      } else if (!archived) {
+        callbacks.current.onDelete(callbacks.current.product);
       }
     },
-    onPanResponderRelease: (_, gesture) => {
-      const displacement = Math.max(archived ? 0 : -maxDrag, currentOffset.current + gesture.dx);
-      if (displacement >= SWIPE_TRIGGER + 40) trigger('edit');
-      else if (displacement <= -(SWIPE_TRIGGER + 40)) trigger('delete');
-      else if (displacement > 42) animateTo(SWIPE_ACTION_WIDTH, 'edit');
-      else if (displacement < -42) animateTo(-SWIPE_ACTION_WIDTH, 'delete');
-      else animateTo(0, null);
-    },
-    onPanResponderTerminate: () => animateTo(0, null),
-  }), [animateTo, archived, maxDrag, translation, trigger]);
+    [animateTo, archived]
+  );
 
-  const IconComponent = productIcons[getProductIconIndex(product.id)];
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_, gesture) =>
+          (!archived ||
+            gesture.dx > 0 ||
+            currentOffset.current > 0) &&
+          Math.abs(gesture.dx) > 9 &&
+          Math.abs(gesture.dx) >
+            Math.abs(gesture.dy) * 1.35,
+
+        onPanResponderGrant: () => {
+          translation.stopAnimation();
+          directionRef.current = null;
+        },
+
+        onPanResponderMove: (_, gesture) => {
+          const next = Math.max(
+            archived ? 0 : -maxDrag,
+            Math.min(
+              maxDrag,
+              currentOffset.current + gesture.dx
+            )
+          );
+
+          translation.setValue(next);
+
+          const nextDirection =
+            next > 5
+              ? 'edit'
+              : next < -5
+                ? 'delete'
+                : null;
+
+          if (directionRef.current !== nextDirection) {
+            directionRef.current = nextDirection;
+            setDirection(nextDirection);
+          }
+        },
+
+        onPanResponderRelease: (_, gesture) => {
+          const displacement = Math.max(
+            archived ? 0 : -maxDrag,
+            Math.min(
+              maxDrag,
+              currentOffset.current + gesture.dx
+            )
+          );
+
+          if (displacement >= SWIPE_TRIGGER + 40) {
+            trigger('edit');
+          } else if (
+            displacement <= -(SWIPE_TRIGGER + 40)
+          ) {
+            trigger('delete');
+          } else if (displacement > 42) {
+            animateTo(SWIPE_ACTION_WIDTH, 'edit');
+          } else if (displacement < -42) {
+            animateTo(-SWIPE_ACTION_WIDTH, 'delete');
+          } else {
+            animateTo(0, null);
+          }
+        },
+
+        onPanResponderTerminate: () => {
+          animateTo(0, null);
+        },
+      }),
+    [animateTo, archived, maxDrag, translation, trigger]
+  );
+
+  const IconComponent =
+    productIcons[getProductIconIndex(product.id)];
+
   return (
     <View style={styles.swipeContainer}>
       <View style={styles.swipeBackground}>
-        {(direction === 'edit' || revealed === 'edit') && (
+        {(direction === 'edit' ||
+          revealed === 'edit') && (
           <LinearGradient
             colors={['#A5C8FF', '#4287ED', '#1D62D0']}
-            start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}
-            style={[styles.swipeAction, styles.swipeLeftAction]}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 0 }}
+            style={[
+              styles.swipeAction,
+              styles.swipeLeftAction,
+            ]}
           >
-            <Pressable onPress={() => trigger('edit')} style={styles.swipeActionTouch}
-              accessibilityRole="button" accessibilityLabel={`${archived ? 'Восстановить' : 'Редактировать'} ${product.name}`}>
-              <Ionicons name={archived ? "refresh-outline" : "pencil-outline"} size={25} color="#FFFFFF" />
+            <Pressable
+              onPress={() => trigger('edit')}
+              style={styles.swipeActionTouch}
+              accessibilityRole="button"
+              accessibilityLabel={`${
+                archived
+                  ? 'Восстановить'
+                  : 'Редактировать'
+              } ${product.name}`}
+            >
+              <Ionicons
+                name={
+                  archived
+                    ? 'refresh-outline'
+                    : 'pencil-outline'
+                }
+                size={25}
+                color="#FFFFFF"
+              />
             </Pressable>
           </LinearGradient>
         )}
-        {!archived && (direction === 'delete' || revealed === 'delete') && (
-          <LinearGradient
-            colors={['#FFB2B2', '#F15C64', '#CF3547']}
-            start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}
-            style={[styles.swipeAction, styles.swipeRightAction]}
-          >
-            <Pressable onPress={() => trigger('delete')} style={styles.swipeActionTouch}
-              accessibilityRole="button" accessibilityLabel={`${product.has_orders ? 'Архивировать' : 'Удалить'} ${product.name}`}>
-              <Ionicons name={product.has_orders ? "archive-outline" : "trash-outline"} size={25} color="#FFFFFF" />
-            </Pressable>
-          </LinearGradient>
-        )}
+
+        {!archived &&
+          (direction === 'delete' ||
+            revealed === 'delete') && (
+            <LinearGradient
+              colors={['#FFB2B2', '#F15C64', '#CF3547']}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 0 }}
+              style={[
+                styles.swipeAction,
+                styles.swipeRightAction,
+              ]}
+            >
+              <Pressable
+                onPress={() => trigger('delete')}
+                style={styles.swipeActionTouch}
+                accessibilityRole="button"
+                accessibilityLabel={`${
+                  product.has_orders
+                    ? 'Архивировать'
+                    : 'Удалить'
+                } ${product.name}`}
+              >
+                <Ionicons
+                  name={
+                    product.has_orders
+                      ? 'archive-outline'
+                      : 'trash-outline'
+                  }
+                  size={25}
+                  color="#FFFFFF"
+                />
+              </Pressable>
+            </LinearGradient>
+          )}
       </View>
+
       <Animated.View
-  style={{
-    borderRadius: 16,
-    transform: [{ translateX: translation }],
-  }}
-  {...panResponder.panHandlers}
->
+        style={{
+          borderRadius: 16,
+          transform: [{ translateX: translation }],
+        }}
+        {...panResponder.panHandlers}
+      >
         <View style={styles.card}>
           <View style={styles.productIconContainer}>
-            {IconComponent ? <IconComponent width={30} height={30} /> :
-              <Ionicons name="cafe-outline" size={26} color="#222222" />}
+            {IconComponent ? (
+              <IconComponent width={30} height={30} />
+            ) : (
+              <Ionicons
+                name="cafe-outline"
+                size={26}
+                color="#222222"
+              />
+            )}
           </View>
+
           <View style={styles.cardInfo}>
-            <Text style={styles.productName} numberOfLines={2}>{product.name}</Text>
+            <Text
+              style={styles.productName}
+              numberOfLines={2}
+            >
+              {product.name}
+            </Text>
+
             <Text style={styles.productUnit}>
-              {product.unit === 'portion' ? `Порция · ${product.pieces_per_portion} шт.` : 'Штука'}
+              {product.unit === 'portion'
+                ? `Порция · ${product.pieces_per_portion} шт.`
+                : 'Штука'}
             </Text>
           </View>
-          <Text style={styles.price}>{Number(product.price).toLocaleString('ru-RU')} ₸</Text>
+
+          <Text style={styles.price}>
+            {Number(product.price).toLocaleString('ru-RU')} ₸
+          </Text>
         </View>
       </Animated.View>
     </View>
@@ -159,40 +311,65 @@ function SwipeProduct({ product, archived, onEdit, onDelete }: SwipeProductProps
 export default function Products() {
   const { token } = useAuth();
 
-  const [products, setProducts] = useState<CatalogProduct[]>([]);
+  const [products, setProducts] = useState<
+    CatalogProduct[]
+  >([]);
+
   const [archived, setArchived] = useState(false);
   const [search, setSearch] = useState('');
+
   const saveLock = useRef(false);
   const actionLock = useRef(false);
   const loadVersion = useRef(0);
+
   const [loading, setLoading] = useState(true);
 
-  // CREATE PRODUCT
   const [showCreate, setShowCreate] = useState(false);
-  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
-  const [confirmation, setConfirmation] = useState<{ product: CatalogProduct; action: 'archive' | 'delete' | 'restore' } | null>(null);
-  const [showConfirmation, setShowConfirmation] = useState(false);
+
+  const [editingProduct, setEditingProduct] =
+    useState<Product | null>(null);
+
+  const [confirmation, setConfirmation] = useState<{
+    product: CatalogProduct;
+    action: 'archive' | 'delete' | 'restore';
+  } | null>(null);
+
+  const [showConfirmation, setShowConfirmation] =
+    useState(false);
+
   const [deleting, setDeleting] = useState(false);
 
   const [name, setName] = useState('');
   const [price, setPrice] = useState('');
-  const [unit, setUnit] =
-    useState<'piece' | 'portion'>('piece');
+
+  const [unit, setUnit] = useState<
+    'piece' | 'portion'
+  >('piece');
+
   const [piecesPerPortion, setPiecesPerPortion] =
     useState('');
 
   const [creating, setCreating] = useState(false);
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  const [keyboardHeight, setKeyboardHeight] =
+    useState(0);
 
   useEffect(() => {
     const show = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
-      (event) => setKeyboardHeight(event.endCoordinates.height)
+      Platform.OS === 'ios'
+        ? 'keyboardWillShow'
+        : 'keyboardDidShow',
+      (event) =>
+        setKeyboardHeight(event.endCoordinates.height)
     );
+
     const hide = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      Platform.OS === 'ios'
+        ? 'keyboardWillHide'
+        : 'keyboardDidHide',
       () => setKeyboardHeight(0)
     );
+
     return () => {
       show.remove();
       hide.remove();
@@ -206,24 +383,28 @@ export default function Products() {
     }
 
     const version = ++loadVersion.current;
+
     try {
       setLoading(true);
 
-      const data = await getProducts(token, { archived });
+      const data = await getProducts(token, {
+        archived,
+      });
 
-      if (version === loadVersion.current) setProducts(data);
+      if (version === loadVersion.current) {
+        setProducts(data);
+      }
     } catch (error) {
-      console.error(
-        'Failed to load products:',
-        error
-      );
+      console.error('Failed to load products:', error);
 
       Alert.alert(
         'Ошибка',
         'Не удалось загрузить товары'
       );
     } finally {
-      if (version === loadVersion.current) setLoading(false);
+      if (version === loadVersion.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -234,15 +415,22 @@ export default function Products() {
   );
 
   // -----------------------------
-  // CREATE PRODUCT
+  // CREATE / EDIT PRODUCT
   // -----------------------------
 
   const openEditModal = (product: Product) => {
     Keyboard.dismiss();
+
     setName(product.name);
     setPrice(String(Number(product.price)));
     setUnit(product.unit);
-    setPiecesPerPortion(product.pieces_per_portion == null ? '' : String(product.pieces_per_portion));
+
+    setPiecesPerPortion(
+      product.pieces_per_portion == null
+        ? ''
+        : String(product.pieces_per_portion)
+    );
+
     setEditingProduct(product);
     setShowCreate(true);
   };
@@ -258,6 +446,7 @@ export default function Products() {
 
   const discardCreateModal = () => {
     if (creating) return;
+
     Keyboard.dismiss();
 
     setShowCreate(false);
@@ -270,18 +459,43 @@ export default function Products() {
 
   const closeCreateModal = () => {
     if (creating || saveLock.current) return;
-    const changed = name !== (editingProduct?.name ?? '') ||
-      price !== (editingProduct ? String(Number(editingProduct.price)) : '') ||
+
+    const changed =
+      name !== (editingProduct?.name ?? '') ||
+      price !==
+        (editingProduct
+          ? String(Number(editingProduct.price))
+          : '') ||
       unit !== (editingProduct?.unit ?? 'piece') ||
-      piecesPerPortion !== (editingProduct?.pieces_per_portion == null ? '' : String(editingProduct.pieces_per_portion));
-    if (!changed) return discardCreateModal();
-    Alert.alert('Несохранённые изменения', 'Закрыть без сохранения?', [
-      { text: 'Продолжить', style: 'cancel' },
-      { text: 'Не сохранять', style: 'destructive', onPress: discardCreateModal },
-    ]);
+      piecesPerPortion !==
+        (editingProduct?.pieces_per_portion == null
+          ? ''
+          : String(editingProduct.pieces_per_portion));
+
+    if (!changed) {
+      return discardCreateModal();
+    }
+
+    Alert.alert(
+      'Несохранённые изменения',
+      'Закрыть без сохранения?',
+      [
+        {
+          text: 'Продолжить',
+          style: 'cancel',
+        },
+        {
+          text: 'Не сохранять',
+          style: 'destructive',
+          onPress: discardCreateModal,
+        },
+      ]
+    );
   };
 
-  const handleSaveProduct = async (allowDuplicate = false) => {
+  const handleSaveProduct = async (
+    allowDuplicate = false
+  ) => {
     if (!token || saveLock.current) return;
 
     if (!name.trim()) {
@@ -289,29 +503,44 @@ export default function Products() {
         'Ошибка',
         'Введите название товара'
       );
+
       return;
     }
 
-    const numericPrice = Number(price.trim().replace(',', '.'));
+    const numericPrice = Number(
+      price.trim().replace(',', '.')
+    );
 
-    if (!Number.isFinite(numericPrice) || numericPrice <= 0 || numericPrice > 9999999999.99 || Math.abs(numericPrice * 100 - Math.round(numericPrice * 100)) > 0.0001) {
+    if (
+      !Number.isFinite(numericPrice) ||
+      numericPrice <= 0 ||
+      numericPrice > 9999999999.99 ||
+      Math.abs(
+        numericPrice * 100 -
+          Math.round(numericPrice * 100)
+      ) > 0.0001
+    ) {
       Alert.alert(
         'Ошибка',
         'Введите корректную цену'
       );
+
       return;
     }
 
     if (unit === 'portion') {
-      const pieces = Number(
-        piecesPerPortion
-      );
+      const pieces = Number(piecesPerPortion);
 
-      if (!Number.isInteger(pieces) || pieces <= 0 || pieces > 2147483647) {
+      if (
+        !Number.isInteger(pieces) ||
+        pieces <= 0 ||
+        pieces > 2147483647
+      ) {
         Alert.alert(
           'Ошибка',
           'Укажите количество штук в порции'
         );
+
         return;
       }
     }
@@ -325,18 +554,40 @@ export default function Products() {
         name: name.trim(),
         price: numericPrice,
         unit,
-        pieces_per_portion: unit === 'portion' ? Number(piecesPerPortion) : undefined,
+        pieces_per_portion:
+          unit === 'portion'
+            ? Number(piecesPerPortion)
+            : undefined,
       };
+
       if (editingProduct) {
-        const updated = await updateProduct(token, editingProduct.id, payload);
-        setProducts((current) => current.map((p) => p.id === updated.id ? updated : p));
+        const updated = await updateProduct(
+          token,
+          editingProduct.id,
+          payload
+        );
+
+        setProducts((current) =>
+          current.map((p) =>
+            p.id === updated.id ? updated : p
+          )
+        );
       } else {
-        const created = await createProduct(token, payload);
-        setProducts((current) => [created, ...current]);
+        const created = await createProduct(
+          token,
+          payload
+        );
+
+        setProducts((current) => [
+          created,
+          ...current,
+        ]);
       }
 
       await loadProducts();
+
       Keyboard.dismiss();
+
       setShowCreate(false);
       setEditingProduct(null);
       setName('');
@@ -344,17 +595,30 @@ export default function Products() {
       setUnit('piece');
       setPiecesPerPortion('');
     } catch (error) {
-      if (error instanceof ApiError && error.code === 'DUPLICATE_PRODUCT_NAME') {
-        Alert.alert('Товар уже существует', error.message, [
-          { text: 'Отмена', style: 'cancel' },
-          { text: 'Сохранить всё равно', onPress: () => void handleSaveProduct(true) },
-        ]);
+      if (
+        error instanceof ApiError &&
+        error.code === 'DUPLICATE_PRODUCT_NAME'
+      ) {
+        Alert.alert(
+          'Товар уже существует',
+          error.message,
+          [
+            {
+              text: 'Отмена',
+              style: 'cancel',
+            },
+            {
+              text: 'Сохранить всё равно',
+              onPress: () =>
+                void handleSaveProduct(true),
+            },
+          ]
+        );
+
         return;
       }
-      console.error(
-        'Failed to save product:',
-        error
-      );
+
+      console.error('Failed to save product:', error);
 
       Alert.alert(
         'Ошибка',
@@ -368,60 +632,120 @@ export default function Products() {
     }
   };
 
-  const openConfirmation = (product: CatalogProduct, action: 'archive' | 'delete' | 'restore') => {
+  // -----------------------------
+  // ARCHIVE / DELETE / RESTORE
+  // -----------------------------
+
+  const openConfirmation = (
+    product: CatalogProduct,
+    action: 'archive' | 'delete' | 'restore'
+  ) => {
     if (actionLock.current || showConfirmation) return;
+
     Keyboard.dismiss();
-    setConfirmation({ product: { ...product }, action });
+
+    setConfirmation({
+      product: { ...product },
+      action,
+    });
+
     setShowConfirmation(true);
   };
 
   const closeConfirmation = () => {
     if (actionLock.current) return;
+
     setShowConfirmation(false);
   };
 
   const handleConfirmation = async () => {
-    if (!token || !confirmation || !showConfirmation || actionLock.current) return;
+    if (
+      !token ||
+      !confirmation ||
+      !showConfirmation ||
+      actionLock.current
+    ) {
+      return;
+    }
+
     const { product, action } = confirmation;
+
     actionLock.current = true;
     setDeleting(true);
-    try {
-      if (action === 'restore') await restoreProduct(token, product.id);
-      else if (action === 'archive') await archiveProduct(token, product.id);
-      else await deleteProduct(token, product.id);
 
-      await new Promise<void>((resolve) => setTimeout(resolve, 300));
+    try {
+      if (action === 'restore') {
+        await restoreProduct(token, product.id);
+      } else if (action === 'archive') {
+        await archiveProduct(token, product.id);
+      } else {
+        await deleteProduct(token, product.id);
+      }
+
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, 300)
+      );
+
       setShowConfirmation(false);
+
       await loadProducts();
     } catch (error) {
-      if (error instanceof ApiError && error.code === 'PRODUCT_HAS_ORDERS') {
+      if (
+        error instanceof ApiError &&
+        error.code === 'PRODUCT_HAS_ORDERS'
+      ) {
         setShowConfirmation(false);
         await loadProducts();
       }
-      Alert.alert('Ошибка', error instanceof Error ? error.message : 'Не удалось выполнить операцию');
+
+      Alert.alert(
+        'Ошибка',
+        error instanceof Error
+          ? error.message
+          : 'Не удалось выполнить операцию'
+      );
     } finally {
       actionLock.current = false;
       setDeleting(false);
     }
   };
 
-  const isRestore = confirmation?.action === 'restore';
-  const isArchive = confirmation?.action === 'archive';
-  const confirmationName = confirmation?.product.name ?? '';
+  const isRestore =
+    confirmation?.action === 'restore';
 
-  const visibleProducts = products.filter(p => p.name.toLowerCase().includes(search.trim().toLowerCase()))
-    .sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+  const isArchive =
+    confirmation?.action === 'archive';
+
+  const confirmationName =
+    confirmation?.product.name ?? '';
+
+  const visibleProducts = products
+    .filter((p) =>
+      p.name
+        .toLowerCase()
+        .includes(search.trim().toLowerCase())
+    )
+    .sort((a, b) =>
+      a.name.localeCompare(b.name, 'ru')
+    );
 
   return (
-    <SafeAreaView style={{ flex: 1 }} edges={['top']}>
-      <View style={styles.container}>
+    <SafeAreaView
+      style={styles.safeArea}
+      edges={['top']}
+    >
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+      >
         {/* HEADER */}
 
         <View style={styles.header}>
           <Pressable
-            onPress={() =>
-              router.back()
-            }
+            onPress={() => router.back()}
             hitSlop={8}
             style={styles.backButtonContainer}
           >
@@ -447,95 +771,148 @@ export default function Products() {
           </Pressable>
         </View>
 
+        {/* ACTIVE / ARCHIVE */}
+
         <View style={styles.typeRow}>
-          <Pressable style={[styles.typeButton, !archived && styles.typeButtonSelected]} onPress={() => { ++loadVersion.current; setLoading(true); setProducts([]); setArchived(false); }} disabled={!archived}>
-            <Text style={[styles.typeButtonText, !archived && styles.typeButtonTextSelected]}>Активные</Text>
+          <Pressable
+            style={[
+              styles.typeButton,
+              !archived && styles.typeButtonSelected,
+            ]}
+            onPress={() => {
+              ++loadVersion.current;
+              setLoading(true);
+              setProducts([]);
+              setArchived(false);
+            }}
+            disabled={!archived}
+          >
+            <Text
+              style={[
+                styles.typeButtonText,
+                !archived &&
+                  styles.typeButtonTextSelected,
+              ]}
+            >
+              Активные
+            </Text>
           </Pressable>
-          <Pressable style={[styles.typeButton, archived && styles.typeButtonSelected]} onPress={() => { ++loadVersion.current; setLoading(true); setProducts([]); setArchived(true); }} disabled={archived}>
-            <Text style={[styles.typeButtonText, archived && styles.typeButtonTextSelected]}>Архив</Text>
+
+          <Pressable
+            style={[
+              styles.typeButton,
+              archived && styles.typeButtonSelected,
+            ]}
+            onPress={() => {
+              ++loadVersion.current;
+              setLoading(true);
+              setProducts([]);
+              setArchived(true);
+            }}
+            disabled={archived}
+          >
+            <Text
+              style={[
+                styles.typeButtonText,
+                archived &&
+                  styles.typeButtonTextSelected,
+              ]}
+            >
+              Архив
+            </Text>
           </Pressable>
         </View>
-        <TextInput style={styles.input} placeholder="Поиск товаров" value={search} onChangeText={setSearch} />
+
+        {/* SEARCH */}
+
+        <TextInput
+          style={styles.input}
+          placeholder="Поиск товаров"
+          value={search}
+          onChangeText={setSearch}
+        />
+
+        {/* PRODUCTS */}
+
         {loading ? (
           <View style={styles.loadingContainer}>
             <ActivityIndicator />
           </View>
-        ) : (
-          <ScrollView
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={
-              styles.scrollContent
-            }
-          >
-            {visibleProducts.length === 0 ? (
-              <View style={styles.emptyCard}>
-                <View style={styles.emptyIcon}>
-  <Ionicons
-    name={
-      search.trim()
-        ? 'search-outline'
-        : archived
-          ? 'archive-outline'
-          : 'cube-outline'
-    }
-    size={30}
-    color="#999999"
-  />
-</View>
+        ) : visibleProducts.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <View style={styles.emptyIcon}>
+              <Ionicons
+                name={
+                  search.trim()
+                    ? 'search-outline'
+                    : archived
+                      ? 'archive-outline'
+                      : 'cube-outline'
+                }
+                size={30}
+                color="#999999"
+              />
+            </View>
 
-<Text style={styles.emptyTitle}>
-  {search.trim()
-    ? 'Ничего не найдено'
-    : archived
-      ? 'Архив пуст'
-      : 'Товаров пока нет'}
-</Text>
+            <Text style={styles.emptyTitle}>
+              {search.trim()
+                ? 'Ничего не найдено'
+                : archived
+                  ? 'Архив пуст'
+                  : 'Товаров пока нет'}
+            </Text>
 
-                <Text
-                  style={styles.emptyText}
-                >
-                  {archived || search ? '' : 'Добавьте первый товар, чтобы использовать его в заказах.'}
+            <Text style={styles.emptyText}>
+              {archived || search
+                ? ''
+                : 'Добавьте первый товар, чтобы использовать его в заказах.'}
+            </Text>
+
+            {!archived && !search && (
+              <Pressable
+                style={styles.emptyButton}
+                onPress={openCreateModal}
+              >
+                <Text style={styles.emptyButtonText}>
+                  Добавить товар
                 </Text>
-
-                {!archived && !search && <Pressable
-                  style={styles.emptyButton}
-                  onPress={openCreateModal}
-                >
-                  <Text
-                    style={
-                      styles.emptyButtonText
-                    }
-                  >
-                    Добавить товар
-                  </Text>
-                </Pressable>}
-              </View>
-            ) : (
-              <>
-                <Text
-                  style={styles.sectionTitle}
-                >
-                  {archived ? 'АРХИВ' : 'МОИ ТОВАРЫ'}
-                </Text>
-
-                <View style={styles.list}>
-                  {visibleProducts.map((product) => (
-                    <SwipeProduct
-                      key={product.id}
-                      product={product}
-                      archived={archived}
-                      onEdit={archived ? (p) => openConfirmation(p, 'restore') : openEditModal}
-                      onDelete={(p) => {
-                        if (!archived) openConfirmation(p, p.has_orders ? 'archive' : 'delete');
-                      }}
-                    />
-                  ))}
-                </View>
-              </>
+              </Pressable>
             )}
-          </ScrollView>
+          </View>
+        ) : (
+          <>
+            <Text style={styles.sectionTitle}>
+              {archived ? 'АРХИВ' : 'МОИ ТОВАРЫ'}
+            </Text>
+
+            <View style={styles.list}>
+              {visibleProducts.map((product) => (
+                <SwipeProduct
+                  key={product.id}
+                  product={product}
+                  archived={archived}
+                  onEdit={
+                    archived
+                      ? (p) =>
+                          openConfirmation(p, 'restore')
+                      : openEditModal
+                  }
+                  onDelete={(p) => {
+                    if (!archived) {
+                      openConfirmation(
+                        p,
+                        p.has_orders
+                          ? 'archive'
+                          : 'delete'
+                      );
+                    }
+                  }}
+                />
+              ))}
+            </View>
+          </>
         )}
-      </View>
+      </ScrollView>
 
       {/* ================================= */}
       {/* CREATE PRODUCT BOTTOM SHEET       */}
@@ -545,15 +922,11 @@ export default function Products() {
         visible={showCreate}
         transparent
         animationType="slide"
-        onRequestClose={
-          closeCreateModal
-        }
+        onRequestClose={closeCreateModal}
       >
         <View style={styles.bottomSheetOverlay}>
           <Pressable
-            style={
-              styles.bottomSheetBackdrop
-            }
+            style={styles.bottomSheetBackdrop}
             onPress={closeCreateModal}
             disabled={creating}
           />
@@ -561,257 +934,287 @@ export default function Products() {
           <View
             style={[
               styles.bottomSheet,
-              { paddingBottom: keyboardHeight + 24 },
+              {
+                paddingBottom: keyboardHeight + 24,
+              },
             ]}
           >
-            <View
-              style={styles.sheetHandle}
-            />
+            <View style={styles.sheetHandle} />
 
             <ScrollView
               style={styles.sheetScroll}
-              contentContainerStyle={styles.sheetScrollContent}
+              contentContainerStyle={
+                styles.sheetScrollContent
+              }
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode="interactive"
               showsVerticalScrollIndicator={false}
             >
-            <View
-              style={styles.sheetHeader}
-            >
-              <View>
-                <Text
-                  style={styles.sheetTitle}
-                >
-                  {editingProduct ? 'Редактировать товар' : 'Новый товар'}
-                </Text>
+              <View style={styles.sheetHeader}>
+                <View>
+                  <Text style={styles.sheetTitle}>
+                    {editingProduct
+                      ? 'Редактировать товар'
+                      : 'Новый товар'}
+                  </Text>
 
-                <Text
-                  style={styles.sheetSubtitle}
+                  <Text style={styles.sheetSubtitle}>
+                    {editingProduct
+                      ? 'Измените данные товара'
+                      : 'Добавьте товар в каталог'}
+                  </Text>
+                </View>
+
+                <Pressable
+                  style={styles.sheetCloseButton}
+                  onPress={closeCreateModal}
+                  disabled={creating}
                 >
-                  {editingProduct ? 'Измените данные товара' : 'Добавьте товар в каталог'}
-                </Text>
+                  <Text style={styles.sheetCloseText}>
+                    ×
+                  </Text>
+                </Pressable>
               </View>
 
-              <Pressable
-                style={
-                  styles.sheetCloseButton
-                }
-                onPress={closeCreateModal}
-                disabled={creating}
-              >
-                <Text
-                  style={
-                    styles.sheetCloseText
-                  }
-                >
-                  ×
-                </Text>
-              </Pressable>
-            </View>
+              {/* NAME */}
 
-            {/* NAME */}
+              <Text style={styles.inputLabel}>
+                НАЗВАНИЕ ТОВАРА
+              </Text>
 
-            <Text
-              style={styles.inputLabel}
-            >
-              НАЗВАНИЕ ТОВАРА
-            </Text>
-
-            <TextInput
-              style={styles.input}
-              placeholder="Например, Red Velvet"
-              placeholderTextColor="#999999"
-              value={name}
-              onChangeText={setName}
-              editable={!creating}
-              autoCapitalize="sentences"
-            />
-
-            {/* PRICE */}
-
-            <Text
-              style={[
-                styles.inputLabel,
-              ]}
-            >
-              ЦЕНА
-            </Text>
-
-            <View style={styles.priceInputWrapper}>
               <TextInput
-                style={styles.priceInput}
-                placeholder="Например, 3000"
+                style={styles.input}
+                placeholder="Например, Red Velvet"
                 placeholderTextColor="#999999"
-                value={price}
-                onChangeText={setPrice}
-                keyboardType="numeric"
+                value={name}
+                onChangeText={setName}
                 editable={!creating}
+                autoCapitalize="sentences"
               />
 
-              <Text
-                style={styles.currency}
-              >
-                ₸
+              {/* PRICE */}
+
+              <Text style={styles.inputLabel}>
+                ЦЕНА
               </Text>
-            </View>
 
-            {/* UNIT */}
-
-            <Text
-              style={[
-                styles.inputLabel,
-              ]}
-            >
-              ЕДИНИЦА ИЗМЕРЕНИЯ
-            </Text>
-
-            <View
-              style={styles.typeRow}
-            >
-              <Pressable
-                style={[
-                  styles.typeButton,
-                  unit === 'piece' &&
-                    styles.typeButtonSelected,
-                ]}
-                onPress={() =>
-                  setUnit('piece')
-                }
-                disabled={creating}
-              >
-                <Text
-                  style={[
-                    styles.typeButtonText,
-                    unit === 'piece' &&
-                      styles.typeButtonTextSelected,
-                  ]}
-                >
-                  Штука
-                </Text>
-              </Pressable>
-
-              <Pressable
-                style={[
-                  styles.typeButton,
-                  unit === 'portion' &&
-                    styles.typeButtonSelected,
-                ]}
-                onPress={() =>
-                  setUnit('portion')
-                }
-                disabled={creating}
-              >
-                <Text
-                  style={[
-                    styles.typeButtonText,
-                    unit === 'portion' &&
-                      styles.typeButtonTextSelected,
-                  ]}
-                >
-                  Порция
-                </Text>
-              </Pressable>
-            </View>
-
-            {/* PIECES PER PORTION */}
-
-            {unit === 'portion' && (
-              <>
-                <Text
-                  style={[
-                    styles.inputLabel,
-                  ]}
-                >
-                  ШТУК В ПОРЦИИ
-                </Text>
-
+              <View style={styles.priceInputWrapper}>
                 <TextInput
-                  style={styles.input}
-                  placeholder="Например, 6"
+                  style={styles.priceInput}
+                  placeholder="Например, 3000"
                   placeholderTextColor="#999999"
-                  value={piecesPerPortion}
-                  onChangeText={
-                    setPiecesPerPortion
-                  }
+                  value={price}
+                  onChangeText={setPrice}
                   keyboardType="numeric"
                   editable={!creating}
                 />
-              </>
-            )}
 
-            {/* SAVE */}
-
-            <Pressable
-              style={[
-                styles.saveButton,
-                creating &&
-                  styles.disabledButton,
-              ]}
-              onPress={() =>
-                void handleSaveProduct()
-              }
-              disabled={creating}
-            >
-              {creating ? (
-                <ActivityIndicator
-                  size="small"
-                  color="#FFFFFF"
-                />
-              ) : (
-                <Text
-                  style={
-                    styles.saveButtonText
-                  }
-                >
-                  {editingProduct ? 'Сохранить изменения' : 'Создать товар'}
+                <Text style={styles.currency}>
+                  ₸
                 </Text>
-              )}
-            </Pressable>
+              </View>
 
-            <Pressable
-              style={
-                styles.sheetCancelButton
-              }
-              onPress={closeCreateModal}
-              disabled={creating}
-            >
-              <Text
-                style={
-                  styles.sheetCancelText
-                }
-              >
-                Отмена
+              {/* UNIT */}
+
+              <Text style={styles.inputLabel}>
+                ЕДИНИЦА ИЗМЕРЕНИЯ
               </Text>
-            </Pressable>
+
+              <View style={styles.typeRow}>
+                <Pressable
+                  style={[
+                    styles.typeButton,
+                    unit === 'piece' &&
+                      styles.typeButtonSelected,
+                  ]}
+                  onPress={() => setUnit('piece')}
+                  disabled={creating}
+                >
+                  <Text
+                    style={[
+                      styles.typeButtonText,
+                      unit === 'piece' &&
+                        styles.typeButtonTextSelected,
+                    ]}
+                  >
+                    Штука
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  style={[
+                    styles.typeButton,
+                    unit === 'portion' &&
+                      styles.typeButtonSelected,
+                  ]}
+                  onPress={() => setUnit('portion')}
+                  disabled={creating}
+                >
+                  <Text
+                    style={[
+                      styles.typeButtonText,
+                      unit === 'portion' &&
+                        styles.typeButtonTextSelected,
+                    ]}
+                  >
+                    Порция
+                  </Text>
+                </Pressable>
+              </View>
+
+              {/* PIECES PER PORTION */}
+
+              {unit === 'portion' && (
+                <>
+                  <Text style={styles.inputLabel}>
+                    ШТУК В ПОРЦИИ
+                  </Text>
+
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Например, 6"
+                    placeholderTextColor="#999999"
+                    value={piecesPerPortion}
+                    onChangeText={setPiecesPerPortion}
+                    keyboardType="numeric"
+                    editable={!creating}
+                  />
+                </>
+              )}
+
+              {/* SAVE */}
+
+              <Pressable
+                style={[
+                  styles.saveButton,
+                  creating && styles.disabledButton,
+                ]}
+                onPress={() =>
+                  void handleSaveProduct()
+                }
+                disabled={creating}
+              >
+                {creating ? (
+                  <ActivityIndicator
+                    size="small"
+                    color="#FFFFFF"
+                  />
+                ) : (
+                  <Text style={styles.saveButtonText}>
+                    {editingProduct
+                      ? 'Сохранить изменения'
+                      : 'Создать товар'}
+                  </Text>
+                )}
+              </Pressable>
+
+              <Pressable
+                style={styles.sheetCancelButton}
+                onPress={closeCreateModal}
+                disabled={creating}
+              >
+                <Text style={styles.sheetCancelText}>
+                  Отмена
+                </Text>
+              </Pressable>
             </ScrollView>
           </View>
         </View>
       </Modal>
 
-      <Modal visible={showConfirmation} transparent animationType="fade"
-        onRequestClose={closeConfirmation}>
+      {/* ================================= */}
+      {/* CONFIRMATION MODAL                */}
+      {/* ================================= */}
+
+      <Modal
+        visible={showConfirmation}
+        transparent
+        animationType="fade"
+        onRequestClose={closeConfirmation}
+      >
         <View style={styles.deleteOverlay}>
-          <Pressable style={StyleSheet.absoluteFill}
-            disabled={deleting} onPress={closeConfirmation} />
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            disabled={deleting}
+            onPress={closeConfirmation}
+          />
+
           <View style={styles.deleteDialog}>
-            <View style={[styles.deleteIconCircle, isRestore && { backgroundColor: '#EAF2FF' }]}>
-              <Ionicons name={isRestore ? 'refresh-outline' : isArchive ? 'archive-outline' : 'trash-outline'}
-                size={26} color={isRestore ? '#4287ED' : '#D8444C'} />
+            <View
+              style={[
+                styles.deleteIconCircle,
+                isRestore && {
+                  backgroundColor: '#EAF2FF',
+                },
+              ]}
+            >
+              <Ionicons
+                name={
+                  isRestore
+                    ? 'refresh-outline'
+                    : isArchive
+                      ? 'archive-outline'
+                      : 'trash-outline'
+                }
+                size={26}
+                color={
+                  isRestore ? '#4287ED' : '#D8444C'
+                }
+              />
             </View>
+
             <Text style={styles.deleteTitle}>
-              {isRestore ? 'Восстановить товар?' : isArchive ? 'Архивировать товар?' : 'Удалить товар?'}
+              {isRestore
+                ? 'Восстановить товар?'
+                : isArchive
+                  ? 'Архивировать товар?'
+                  : 'Удалить товар?'}
             </Text>
+
             <Text style={styles.deleteDescription}>
-              {isRestore ? `«${confirmationName}» снова будет доступен в каталоге.` : isArchive ? `«${confirmationName}» будет скрыт из каталога. История заказов сохранится.` : `«${confirmationName}» будет удалён без возможности восстановления.`}
+              {isRestore
+                ? `«${confirmationName}» снова будет доступен в каталоге.`
+                : isArchive
+                  ? `«${confirmationName}» будет скрыт из каталога. История заказов сохранится.`
+                  : `«${confirmationName}» будет удалён без возможности восстановления.`}
             </Text>
+
             <View style={styles.deleteButtons}>
-              <Pressable disabled={deleting} style={styles.deleteCancelButton} onPress={closeConfirmation}>
-                <Text style={styles.deleteCancelText}>Отмена</Text>
+              <Pressable
+                disabled={deleting}
+                style={styles.deleteCancelButton}
+                onPress={closeConfirmation}
+              >
+                <Text style={styles.deleteCancelText}>
+                  Отмена
+                </Text>
               </Pressable>
-              <Pressable disabled={deleting} style={[styles.deleteConfirmButton, isRestore && { backgroundColor: '#4287ED' }]}
-                onPress={() => void handleConfirmation()}>
-                {deleting ? <ActivityIndicator color="#FFFFFF" /> :
-                  <Text style={styles.deleteConfirmText}>{isRestore ? 'Восстановить' : isArchive ? 'В архив' : 'Удалить'}</Text>}
+
+              <Pressable
+                disabled={deleting}
+                style={[
+                  styles.deleteConfirmButton,
+                  isRestore && {
+                    backgroundColor: '#4287ED',
+                  },
+                ]}
+                onPress={() =>
+                  void handleConfirmation()
+                }
+              >
+                {deleting ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Text
+                    style={styles.deleteConfirmText}
+                  >
+                    {isRestore
+                      ? 'Восстановить'
+                      : isArchive
+                        ? 'В архив'
+                        : 'Удалить'}
+                  </Text>
+                )}
               </Pressable>
             </View>
           </View>
@@ -822,13 +1225,19 @@ export default function Products() {
 }
 
 const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+  },
+
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',
-    paddingHorizontal: 24,
   },
 
   scrollContent: {
+    flexGrow: 1,
+    paddingHorizontal: 24,
     paddingBottom: 40,
   },
 
@@ -945,41 +1354,41 @@ const styles = StyleSheet.create({
 
   /* EMPTY */
 
- emptyCard: {
-  paddingVertical: 20,
-  paddingHorizontal: 16,
-  borderRadius: 16,
-  backgroundColor: '#FAFAFA',
-  alignItems: 'center',
-},
+  emptyCard: {
+    paddingVertical: 20,
+    paddingHorizontal: 16,
+    borderRadius: 16,
+    backgroundColor: '#FAFAFA',
+    alignItems: 'center',
+  },
 
-emptyIcon: {
-  width: 56,
-  height: 56,
-  borderRadius: 22,
-  backgroundColor: '#EFEFEF',
-  alignItems: 'center',
-  justifyContent: 'center',
-  marginBottom: 10,
-},
+  emptyIcon: {
+    width: 56,
+    height: 56,
+    borderRadius: 22,
+    backgroundColor: '#EFEFEF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 10,
+  },
 
-emptyTitle: {
-  fontSize: 16,
-  lineHeight: 20,
-  fontWeight: '600',
-  color: '#222222',
-  textAlign: 'center',
-  marginBottom: 4,
-},
+  emptyTitle: {
+    fontSize: 16,
+    lineHeight: 20,
+    fontWeight: '600',
+    color: '#222222',
+    textAlign: 'center',
+    marginBottom: 4,
+  },
 
-emptyText: {
-  fontSize: 13,
-  lineHeight: 18,
-  color: '#999999',
-  textAlign: 'center',
-  marginBottom: 8,
-  maxWidth: 250,
-},
+  emptyText: {
+    fontSize: 13,
+    lineHeight: 18,
+    color: '#999999',
+    textAlign: 'center',
+    marginBottom: 8,
+    maxWidth: 250,
+  },
 
   emptyButton: {
     minHeight: 48,
@@ -1077,7 +1486,6 @@ emptyText: {
   inputLabel: {
     marginLeft: 2,
     marginBottom: 7,
-    
     fontSize: 11,
     lineHeight: 15,
     fontWeight: '700',
@@ -1085,18 +1493,14 @@ emptyText: {
     letterSpacing: 0.7,
   },
 
-
-
   input: {
     height: 50,
+    backgroundColor: '#F7F7F7',
     paddingHorizontal: 14,
-    borderWidth: 1,
-    borderColor: '#DDDDDD',
-    borderRadius: 10,
-    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
     fontSize: 15,
     color: '#111111',
-    marginBottom: 15
+    marginBottom: 15,
   },
 
   priceInputWrapper: {
@@ -1116,7 +1520,6 @@ emptyText: {
     paddingHorizontal: 14,
     fontSize: 15,
     color: '#111111',
-
   },
 
   currency: {
@@ -1189,38 +1592,44 @@ emptyText: {
     fontWeight: '600',
   },
 
+  /* SWIPE */
+
   swipeContainer: {
-  borderRadius: 16,
-  overflow: 'hidden',
-  backgroundColor: '#F7F7F7',
-},
+    borderRadius: 16,
+    overflow: 'hidden',
+    backgroundColor: '#F7F7F7',
+  },
+
   swipeBackground: {
     ...StyleSheet.absoluteFillObject,
     flexDirection: 'row',
     justifyContent: 'space-between',
   },
+
   swipeAction: {
-  position: 'absolute',
-  top: 0,
-  bottom: 0,
-  width: SWIPE_ACTION_WIDTH + 15,
-  justifyContent: 'center',
-  alignItems: 'center',
-},
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: SWIPE_ACTION_WIDTH + 15,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
 
-swipeLeftAction: {
-  left: -5,
-},
+  swipeLeftAction: {
+    left: -5,
+  },
 
-swipeRightAction: {
-  right: -5,
-},
+  swipeRightAction: {
+    right: -5,
+  },
+
   swipeActionTouch: {
     width: '100%',
     height: '100%',
     alignItems: 'center',
     justifyContent: 'center',
   },
+
   productIconContainer: {
     width: 44,
     height: 44,
@@ -1231,6 +1640,9 @@ swipeRightAction: {
     alignItems: 'center',
     overflow: 'hidden',
   },
+
+  /* CONFIRMATION */
+
   deleteOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.35)',
@@ -1238,6 +1650,7 @@ swipeRightAction: {
     justifyContent: 'center',
     paddingHorizontal: 32,
   },
+
   deleteDialog: {
     width: '100%',
     maxWidth: 340,
@@ -1246,6 +1659,7 @@ swipeRightAction: {
     backgroundColor: '#FFFFFF',
     alignItems: 'center',
   },
+
   deleteIconCircle: {
     width: 54,
     height: 54,
@@ -1255,12 +1669,14 @@ swipeRightAction: {
     justifyContent: 'center',
     marginBottom: 14,
   },
+
   deleteTitle: {
     fontSize: 20,
     fontWeight: '700',
     color: '#111111',
     marginBottom: 8,
   },
+
   deleteDescription: {
     textAlign: 'center',
     fontSize: 14,
@@ -1268,11 +1684,13 @@ swipeRightAction: {
     color: '#777777',
     marginBottom: 22,
   },
+
   deleteButtons: {
     flexDirection: 'row',
     gap: 10,
     width: '100%',
   },
+
   deleteCancelButton: {
     flex: 1,
     minHeight: 48,
@@ -1281,6 +1699,7 @@ swipeRightAction: {
     alignItems: 'center',
     justifyContent: 'center',
   },
+
   deleteConfirmButton: {
     flex: 1,
     minHeight: 48,
@@ -1289,6 +1708,16 @@ swipeRightAction: {
     alignItems: 'center',
     justifyContent: 'center',
   },
-  deleteCancelText: { fontSize: 14, fontWeight: '600', color: '#333333' },
-  deleteConfirmText: { fontSize: 14, fontWeight: '600', color: '#FFFFFF' },
+
+  deleteCancelText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#333333',
+  },
+
+  deleteConfirmText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#FFFFFF',
+  },
 });

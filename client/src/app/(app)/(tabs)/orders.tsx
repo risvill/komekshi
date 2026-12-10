@@ -1,3 +1,4 @@
+import { Ionicons } from '@expo/vector-icons';
 import {
   router,
   useFocusEffect,
@@ -7,6 +8,7 @@ import { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -18,7 +20,33 @@ import { useAuth } from '@/context/AuthContext';
 import { getOrders } from '@/services/ordersService';
 import { Order } from '@/types/order';
 
-type OrderTab = 'accepted' | 'drafts' | 'completed';
+type OrderTab = 'accepted' | 'drafts' | 'completed' | 'cancelled';
+type ListOrder = Order & {
+  is_overdue?: boolean;
+  has_debt?: boolean;
+  remaining_amount?: string | number;
+  retained_amount?: string | number;
+  payment_status?: string;
+  client_phone?: string | null;
+};
+
+function localDate(value: string | null | undefined) {
+  if (!value) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Almaty', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(date);
+  const part = (type: string) => parts.find(p => p.type === type)?.value;
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+function formatMoney(value: string | number) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) : String(value);
+}
+
 
 function formatOrderDate(
   dateString: string | null | undefined
@@ -27,14 +55,16 @@ function formatOrderDate(
     return '';
   }
 
-  const match = dateString.match(
+  const match = localDate(dateString).match(
     /^(\d{4})-(\d{2})-(\d{2})/
   );
 
   if (match) {
     const [, year, month, day] = match;
 
-    return `${day}.${month}.${year}`;
+    const months = ['янв.', 'февр.', 'мар.', 'апр.', 'мая', 'июня', 'июля', 'авг.', 'сент.', 'окт.', 'нояб.', 'дек.'];
+    const currentYear = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Almaty', year: 'numeric' }).format(new Date());
+    return `${Number(day)} ${months[Number(month) - 1]}${year === currentYear ? '' : ` ${year}`}`;
   }
 
   const date = new Date(dateString);
@@ -72,12 +102,9 @@ function formatOrderTime(
 }
 
 function getOrderTimestamp(order: Order) {
-  const date = order.order_date || '9999-12-31';
-  const time = order.order_time || '00:00';
-
-  return new Date(
-    `${date.slice(0, 10)}T${time.slice(0, 5)}:00`
-  ).getTime();
+  const date = localDate(order.order_date);
+  if (!date) return null;
+  return Date.parse(`${date}T${order.order_time?.slice(0, 5) || '23:59'}:00Z`);
 }
 
 function getStatusLabel(status: string) {
@@ -105,47 +132,6 @@ function getStatusLabel(status: string) {
   }
 }
 
-function getStatusColors(status: string) {
-  switch (status) {
-    case 'DRAFT':
-      return {
-        backgroundColor: '#EAEAEA',
-        color: '#555555',
-      };
-
-    case 'ACCEPTED':
-    case 'IN_PROGRESS':
-      return {
-        backgroundColor: '#E8F1FA',
-        color: '#286090',
-      };
-
-    case 'AWAITING_PICKUP':
-      return {
-        backgroundColor: '#F4EFE2',
-        color: '#806A2F',
-      };
-
-    case 'COMPLETED':
-      return {
-        backgroundColor: '#E8F3EC',
-        color: '#287044',
-      };
-
-    case 'CANCELLED':
-      return {
-        backgroundColor: '#F3E8E8',
-        color: '#A33A3A',
-      };
-
-    default:
-      return {
-        backgroundColor: '#EAEAEA',
-        color: '#555555',
-      };
-  }
-}
-
 export default function Orders() {
   const { token } = useAuth();
 
@@ -155,8 +141,11 @@ export default function Orders() {
 
   const showBack = from === 'today';
 
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [orders, setOrders] = useState<ListOrder[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [search, setSearch] = useState('');
   const [activeTab, setActiveTab] =
     useState<OrderTab>('accepted');
@@ -164,30 +153,34 @@ export default function Orders() {
   const [sortAscending, setSortAscending] =
     useState(true);
 
-  const loadOrders = async () => {
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-
-    try {
-      const data = await getOrders(token);
-      setOrders(data);
-    } catch (error) {
-      console.error(
-        'Failed to load orders:',
-        error
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useFocusEffect(
     useCallback(() => {
-      loadOrders();
-    }, [token])
+      let active = true;
+      setLoadError('');
+      if (!token) {
+        setOrders([]);
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+      void getOrders(token).then(data => {
+        if (active) setOrders(data);
+      }).catch(error => {
+        if (active) setLoadError(error instanceof Error ? error.message : 'Не удалось загрузить заказы');
+      }).finally(() => {
+        if (active) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      });
+      return () => { active = false; };
+    }, [token, reloadKey])
   );
+
+  const refresh = () => {
+    setRefreshing(true);
+    setReloadKey(value => value + 1);
+  };
 
   const filteredOrders = useMemo(() => {
     let result = orders;
@@ -213,32 +206,29 @@ export default function Orders() {
       );
     }
 
+    if (activeTab === 'cancelled') {
+      result = result.filter(order => order.status === 'CANCELLED');
+    }
+
     const searchValue =
       search.trim().toLowerCase();
 
     if (searchValue) {
-      result = result.filter((order) => {
-        const clientName =
-          order.client_name?.toLowerCase() || '';
-
-        const itemsText = (order.items ?? [])
-          .map((item) => item.name.toLowerCase())
-          .join(' ');
-
-        return (
-          clientName.includes(searchValue) ||
-          itemsText.includes(searchValue)
-        );
-      });
+      result = result.filter(order => (order.client_name?.toLowerCase() || '').includes(searchValue));
     }
 
     result = [...result].sort((a, b) => {
       const dateA = getOrderTimestamp(a);
       const dateB = getOrderTimestamp(b);
 
-      return sortAscending
-        ? dateA - dateB
-        : dateB - dateA;
+      if (dateA === null || dateB === null) {
+        if (dateA === null && dateB === null) return b.created_at.localeCompare(a.created_at);
+        return dateA === null ? 1 : -1;
+      }
+      const dayA = localDate(a.order_date);
+      const dayB = localDate(b.order_date);
+      if (dayA === dayB && !!a.order_time !== !!b.order_time) return a.order_time ? -1 : 1;
+      return (sortAscending ? dateA - dateB : dateB - dateA) || a.id.localeCompare(b.id);
     });
 
     return result;
@@ -264,6 +254,7 @@ export default function Orders() {
         styles.contentContainer
       }
       showsVerticalScrollIndicator={false}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}
     >
       <View style={showBack ? styles.todayHeader : styles.header}>
       {showBack ? (
@@ -319,76 +310,23 @@ export default function Orders() {
 
       <TextInput
         style={styles.searchInput}
-        placeholder="Поиск по клиенту или товару"
+        placeholder="Поиск по клиенту"
         placeholderTextColor="#999"
         value={search}
         onChangeText={setSearch}
       />
 
       <View style={styles.tabs}>
-        <Pressable
-          style={[
-            styles.tab,
-            activeTab === 'accepted' &&
-              styles.tabActive,
-          ]}
-          onPress={() =>
-            setActiveTab('accepted')
-          }
-        >
-          <Text
-            style={[
-              styles.tabText,
-              activeTab === 'accepted' &&
-                styles.tabTextActive,
-            ]}
-          >
-            Принятые
-          </Text>
-        </Pressable>
-
-        <Pressable
-          style={[
-            styles.tab,
-            activeTab === 'drafts' &&
-              styles.tabActive,
-          ]}
-          onPress={() =>
-            setActiveTab('drafts')
-          }
-        >
-          <Text
-            style={[
-              styles.tabText,
-              activeTab === 'drafts' &&
-                styles.tabTextActive,
-            ]}
-          >
-            Черновики
-          </Text>
-        </Pressable>
-
-        <Pressable
-          style={[
-            styles.tab,
-            activeTab === 'completed' &&
-              styles.tabActive,
-          ]}
-          onPress={() =>
-            setActiveTab('completed')
-          }
-        >
-          <Text
-            style={[
-              styles.tabText,
-              activeTab === 'completed' &&
-                styles.tabTextActive,
-            ]}
-          >
-            Завершённые
-          </Text>
-        </Pressable>
-
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabList}>
+          {([
+            ['accepted', 'Принятые'], ['drafts', 'Черновики'],
+            ['completed', 'Завершённые'], ['cancelled', 'Отменённые'],
+          ] as const).map(([key, label]) => (
+            <Pressable key={key} style={[styles.tab, activeTab === key && styles.tabActive]} onPress={() => setActiveTab(key)}>
+              <Text style={[styles.tabText, activeTab === key && styles.tabTextActive]}>{label}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
         <Pressable
           style={styles.sortButton}
           onPress={() =>
@@ -403,29 +341,43 @@ export default function Orders() {
       </View>
 
       <View style={styles.list}>
-        {filteredOrders.length === 0 ? (
+        {loadError ? (
+          <View style={styles.errorCard}>
+            <Text style={styles.emptyTitle}>Не удалось обновить заказы</Text>
+            <Text style={styles.emptyText}>{loadError}</Text>
+            <Pressable onPress={refresh} disabled={refreshing} style={styles.retryButton}><Text style={styles.retryText}>Повторить</Text></Pressable>
+          </View>
+        ) : null}
+        {filteredOrders.length === 0 ? (!loadError && (
           <View style={styles.emptyState}>
             <Text style={styles.emptyTitle}>
               Заказов нет
             </Text>
 
             <Text style={styles.emptyText}>
-              В этом разделе пока нет заказов
+              {search.trim() ? 'Попробуйте изменить запрос' : 'В этом разделе пока нет заказов'}
             </Text>
           </View>
-        ) : (
+        )) : (
           filteredOrders.map((order) => {
-            const visibleItems =
-              (order.items ?? []).slice(0, 2);
-
-            const formattedDate =
-              formatOrderDate(order.order_date);
-
-            const formattedTime =
-              formatOrderTime(order.order_time);
-
-            const statusColors =
-              getStatusColors(order.status);
+            const formattedDate = formatOrderDate(order.order_date);
+            const formattedTime = formatOrderTime(order.order_time);
+            const dateLabel = [formattedDate, formattedTime].filter(Boolean).join(' · ') || 'Без даты';
+            const overdue = order.is_overdue === true && activeTab === 'accepted';
+            const financial = order.status !== 'DRAFT' && order.status !== 'CANCELLED';
+            const paid = order.payment_status === 'PAID';
+            const total = Number(order.total);
+            const remaining = Number(order.remaining_amount);
+            const known = paid || (order.remaining_amount != null && Number.isFinite(remaining));
+            const fraction = paid ? 1 : total > 0 && known ? Math.max(0, Math.min(1, (total - remaining) / total)) : 0;
+            const percent = paid ? 100 : Math.min(99, Math.round(fraction * 100));
+            const retained = Number(order.retained_amount || 0);
+            const paymentLabel = paid ? '✓ Оплачен' : known ? `Ост. ${formatMoney(remaining)} ₸` : 'Оплата не указана';
+            const palette = paid
+              ? { background: '#EAF1EB', track: '#D5E3D7', fill: '#67947B', text: '#397B54' }
+              : fraction > 0
+                ? { background: '#F3EFE5', track: '#E3DAC5', fill: '#B5A075', text: '#777777' }
+                : { background: '#F0F0F0', track: '#DDDDDD', fill: '#999999', text: '#777777' };
 
             return (
               <Pressable
@@ -440,72 +392,34 @@ export default function Orders() {
                   })
                 }
               >
-                <View style={styles.cardHeader}>
-                  <Text
-                    style={styles.clientName}
-                    numberOfLines={1}
-                  >
-                    {order.client_name ||
-                      'Без клиента'}
-                  </Text>
-
-                  <Text style={styles.total}>
-                    {order.total} ₸
-                  </Text>
+                <View style={styles.cardBody}>
+                  <View style={styles.cardHeader}>
+                    <Text style={styles.clientName} numberOfLines={1}>{order.client_name || 'Без клиента'}</Text>
+                    <Text style={styles.statusText} numberOfLines={1}>{getStatusLabel(order.status)}</Text>
+                  </View>
+                  <View style={styles.cardHeader}>
+                    <View style={styles.dateRow}>
+                      <Ionicons name="time-outline" size={14} color={overdue ? '#B83A3A' : '#999999'} />
+                      <Text style={[styles.date, overdue && styles.overdue]} numberOfLines={1}>{dateLabel}</Text>
+                    </View>
+                    <Text style={styles.total} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>{formatMoney(order.total)} ₸</Text>
+                  </View>
                 </View>
-
-                <View
-                  style={[
-                    styles.statusBadge,
-                    {
-                      backgroundColor:
-                        statusColors.backgroundColor,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.statusBadgeText,
-                      {
-                        color:
-                          statusColors.color,
-                      },
-                    ]}
-                  >
-                    {getStatusLabel(
-                      order.status
-                    )}
-                  </Text>
-                </View>
-
-                <View style={styles.items}>
-                  {visibleItems.map((item) => (
-                    <Text
-                      key={item.id}
-                      style={styles.itemDetails}
-                      numberOfLines={1}
-                    >
-                      {item.name} — {item.quantity} ×{' '}
-                      {item.price} ₸
-                    </Text>
-                  ))}
-
-                  {(order.items ?? []).length > 2 && (
-                    <Text style={styles.moreItems}>
-                      ...
-                    </Text>
-                  )}
-                </View>
-
-                {(formattedDate ||
-                  formattedTime) && (
-                  <Text style={styles.date}>
-                    {formattedDate}
-                    {formattedTime
-                      ? ` • ${formattedTime}`
-                      : ''}
-                  </Text>
-                )}
+                {financial ? (
+                  <View style={[styles.paymentFooter, { backgroundColor: palette.background }]}>
+                    {known && <>
+                      <Text style={[styles.percent, { color: palette.text }]}>{percent}%</Text>
+                      <View style={[styles.progressTrack, { backgroundColor: palette.track }]}>
+                        <View style={[styles.progressFill, { backgroundColor: palette.fill, width: `${fraction * 100}%` as `${number}%` }]} />
+                      </View>
+                    </>}
+                    <Text style={[styles.paymentText, { color: palette.text }, !known && { flex: 1 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>{paymentLabel}</Text>
+                  </View>
+                ) : order.status === 'CANCELLED' && retained > 0 ? (
+                  <View style={[styles.paymentFooter, { backgroundColor: '#F0F0F0' }]}>
+                    <Text style={styles.retainedText}>Удержано: {formatMoney(retained)} ₸</Text>
+                  </View>
+                ) : null}
               </Pressable>
             );
           })
@@ -516,6 +430,11 @@ export default function Orders() {
 }
 
 const styles = StyleSheet.create({
+  overdue: { color: '#B83A3A' },
+  paid: { color: '#397B54' },
+  errorCard: { backgroundColor: '#F7F7F7', borderRadius: 16, padding: 16, marginTop: 12, alignItems: 'center' },
+  retryButton: { backgroundColor: '#111111', borderRadius: 10, padding: 12, marginTop: 12 },
+  retryText: { color: '#FFFFFF', fontWeight: '600' },
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',
@@ -644,8 +563,9 @@ const styles = StyleSheet.create({
     borderBottomColor: '#EEEEEE',
   },
 
+  tabList: { gap: 4 },
   tab: {
-    flex: 1,
+    paddingHorizontal: 10,
     paddingVertical: 12,
     alignItems: 'center',
   },
@@ -688,67 +608,21 @@ const styles = StyleSheet.create({
   },
 
   orderCard: {
-    marginTop: 12,
-    padding: 16,
-    borderRadius: 16,
-    backgroundColor: '#F7F7F7',
+    marginTop: 12, borderRadius: 16, backgroundColor: '#F8F8F8', overflow: 'hidden',
   },
-
-  cardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-
-  clientName: {
-    flex: 1,
-    fontSize: 17,
-    fontWeight: '600',
-    color: '#111111',
-  },
-
-  total: {
-    marginLeft: 12,
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#111111',
-  },
-
-  statusBadge: {
-    alignSelf: 'flex-start',
-    marginTop: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-  },
-
-  statusBadgeText: {
-    fontSize: 12,
-    fontWeight: '600',
-  },
-
-  items: {
-    marginTop: 10,
-  },
-
-  itemDetails: {
-    marginTop: 5,
-    fontSize: 14,
-    color: '#666666',
-  },
-
-  moreItems: {
-    marginTop: 4,
-    fontSize: 14,
-    color: '#999999',
-    letterSpacing: 1,
-  },
-
-  date: {
-    marginTop: 12,
-    fontSize: 13,
-    color: '#888888',
-  },
+  cardBody: { padding: 12, gap: 4 },
+  cardHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, minHeight: 24 },
+  clientName: { flex: 1, fontSize: 18, fontWeight: '600', color: '#111111' },
+  statusText: { fontSize: 12, color: '#888888', flexShrink: 0 },
+  total: { fontSize: 19, fontWeight: '600', color: '#111111', flexShrink: 1, fontVariant: ['tabular-nums'] },
+  dateRow: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 },
+  date: { fontSize: 12, color: '#888888', flexShrink: 1 },
+  paymentFooter: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8, gap: 8 },
+  percent: { width: 40, flexShrink: 0,fontSize: 12, fontWeight: '400', fontVariant: ['tabular-nums'] },
+  progressTrack: { flex: 1, height: 4, borderRadius: 2, overflow: 'hidden' },
+  progressFill: { height: 4, borderRadius: 2 },
+  paymentText: { width: 110, fontSize: 12, textAlign: 'right', fontVariant: ['tabular-nums'] },
+  retainedText: { fontSize: 12, color: '#777777', flex: 1, textAlign: 'right' },
 
   emptyState: {
     paddingVertical: 60,

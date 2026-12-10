@@ -8,7 +8,10 @@ import {
   StyleSheet,
   Text,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import {
+  SafeAreaView,
+  useSafeAreaInsets,
+} from 'react-native-safe-area-context';
 import { useEffect, useRef } from 'react';
 
 function FloatingTabBar() {
@@ -16,34 +19,29 @@ function FloatingTabBar() {
 
   const tabs = [
     {
-      name: 'Today',
+      name: 'Сегодня',
       route: '/',
       icon: 'home-outline' as const,
-      activeIcon: 'home' as const,
     },
     {
-      name: 'Orders',
+      name: 'Заказы',
       route: '/orders',
       icon: 'receipt-outline' as const,
-      activeIcon: 'receipt' as const,
     },
     {
-      name: 'Calendar',
+      name: 'Календарь',
       route: '/calendar',
       icon: 'calendar-outline' as const,
-      activeIcon: 'calendar' as const,
     },
     {
-      name: 'Clients',
+      name: 'Клиенты',
       route: '/clients',
       icon: 'people-outline' as const,
-      activeIcon: 'people' as const,
     },
     {
-      name: 'More',
+      name: 'Ещё',
       route: '/more',
       icon: 'ellipsis-horizontal' as const,
-      activeIcon: 'ellipsis-horizontal' as const,
     },
   ];
 
@@ -59,7 +57,9 @@ function FloatingTabBar() {
   };
 
   const handlePress = (route: string) => {
-    router.replace(route as any);
+    if (!isActive(route)) {
+      router.replace(route as any);
+    }
   };
 
   return (
@@ -71,41 +71,37 @@ function FloatingTabBar() {
           <Pressable
             key={tab.name}
             onPress={() => handlePress(tab.route)}
-            hitSlop={4}
+            accessibilityRole="tab"
+            accessibilityLabel={tab.name}
+            accessibilityState={{ selected: active }}
             style={({ pressed }) => [
               styles.tab,
               pressed && styles.pressed,
             ]}
           >
             <View
+  style={[
+    styles.tabIndicator,
+    active && styles.activeIndicator,
+  ]}
+/>
+            <Ionicons
+              name={tab.icon}
+              size={24}
+              color={
+                active ? '#B83A3A' : '#888888'
+              }
+            />
+
+            <Text
+              numberOfLines={1}
               style={[
-                styles.tabContent,
-                active && styles.activeTab,
+                styles.label,
+                active && styles.activeLabel,
               ]}
             >
-              <Ionicons
-                name={
-                  active
-                    ? tab.activeIcon
-                    : tab.icon
-                }
-                size={22}
-                color={
-                  active
-                    ? '#FFFFFF'
-                    : '#6F6F73'
-                }
-              />
-
-              <Text
-                style={[
-                  styles.label,
-                  active && styles.activeLabel,
-                ]}
-              >
-                {tab.name}
-              </Text>
-            </View>
+              {tab.name}
+            </Text>
           </Pressable>
         );
       })}
@@ -115,6 +111,7 @@ function FloatingTabBar() {
 
 export default function TabsLayout() {
   const pathname = usePathname();
+  const insets = useSafeAreaInsets();
 
   const opacity = useRef(
     new Animated.Value(1)
@@ -128,7 +125,7 @@ export default function TabsLayout() {
     opacity.setValue(0);
     translateY.setValue(4);
 
-    Animated.parallel([
+    const animation = Animated.parallel([
       Animated.timing(opacity, {
         toValue: 1,
         duration: 500,
@@ -142,8 +139,12 @@ export default function TabsLayout() {
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
-    ]).start();
-  }, [pathname]);
+    ]);
+
+    animation.start();
+
+    return () => animation.stop();
+  }, [pathname, opacity, translateY]);
 
   return (
     <SafeAreaView
@@ -156,18 +157,13 @@ export default function TabsLayout() {
             styles.tabsContainer,
             {
               opacity,
-              transform: [
-                {
-                  translateY,
-                },
-              ],
+              transform: [{ translateY }],
             },
           ]}
         >
           <Tabs
             screenOptions={{
               headerShown: false,
-
               tabBarStyle: {
                 display: 'none',
               },
@@ -181,7 +177,14 @@ export default function TabsLayout() {
           </Tabs>
         </Animated.View>
 
-        <View style={styles.bottomArea}>
+        <View
+          style={[
+            styles.bottomArea,
+            {
+              paddingBottom: insets.bottom,
+            },
+          ]}
+        >
           <FloatingTabBar />
         </View>
       </View>
@@ -205,84 +208,66 @@ const styles = StyleSheet.create({
   },
 
   bottomArea: {
-    position: 'absolute',
-    left: 12,
-    right: 12,
-    bottom: 0,
+  backgroundColor: '#FFFFFF',
+},
 
-    paddingBottom: 0,
-  },
+bar: {
+  width: '100%',
+  height: 62,
 
-  bar: {
-    width: '100%',
-    height: 85,
+  paddingHorizontal: 8,
 
-    paddingHorizontal: 6,
-    paddingTop: 15,
-    paddingBottom: 30,
+  flexDirection: 'row',
+  alignItems: 'center',
+  justifyContent: 'space-between',
 
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  backgroundColor: '#FFFFFF',
 
-    backgroundColor: '#FFFFFF',
+  borderTopWidth: 1,
+  borderTopColor: '#EEEEEE',
+},
 
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
+tab: {
+  flex: 1,
+  height: '100%',
 
-    borderBottomLeftRadius: 0,
-    borderBottomRightRadius: 0,
+  alignItems: 'center',
+  justifyContent: 'center',
 
-    shadowColor: '#000000',
-    shadowOffset: {
-      width: 0,
-      height: -3,
-    },
-    shadowOpacity: 0.14,
-    shadowRadius: 12,
+  paddingTop: 5,
+  gap: 5,
+},
 
-    elevation: 10,
-  },
+tabIndicator: {
+  position: 'absolute',
+  top: -1,
 
-  tab: {
-    flex: 1,
-    height: 60,
+  width: 28,
+  height: 3,
 
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  borderBottomLeftRadius: 3,
+  borderBottomRightRadius: 3,
 
-  tabContent: {
-    minWidth: 58,
-    height: 52,
+  backgroundColor: 'transparent',
+},
 
-    paddingHorizontal: 9,
-
-    borderRadius: 24,
-
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  activeTab: {
-    backgroundColor: '#111111',
-  },
+activeIndicator: {
+  backgroundColor: '#B83A3A',
+},
 
   label: {
-    marginTop: 2,
-
-    fontSize: 9,
-    lineHeight: 12,
+    fontSize: 10,
+    lineHeight: 13,
     fontWeight: '500',
-
-    color: '#6F6F73',
+    color: '#888888',
   },
 
   activeLabel: {
-    color: '#FFFFFF',
+    color: '#B83A3A',
+    fontWeight: '600',
   },
 
   pressed: {
-    opacity: 0.7,
+    opacity: 0.6,
   },
 });

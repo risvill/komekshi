@@ -1,13 +1,16 @@
 
 import {
   router,
+  useNavigation,
   useLocalSearchParams,
 } from 'expo-router';
 
-import { useState, useEffect, useRef  } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { usePreventRemove } from '@react-navigation/native';
 
 import {
   Alert,
+  Modal,
   ActivityIndicator,
   Keyboard,
   Platform,
@@ -26,9 +29,22 @@ import { Feather } from '@expo/vector-icons';
 
 import { useAuth } from '@/context/AuthContext';
 import { createClient } from '@/services/clientsService';
+import { ApiError } from '@/services/api';
+
+type Duplicate = { id: string; name: string; phone: string; is_active: boolean };
+type Payload = { name: string; phone: string; allow_duplicate?: boolean };
 
 export default function NewClient() {
   const { token } = useAuth();
+  const navigation = useNavigation();
+  const lock = useRef(false);
+  const exitLock = useRef(false);
+  const [destination, setDestination] = useState<string | null>(null);
+  const [modalClosing, setModalClosing] = useState(false);
+  const [duplicateVisible, setDuplicateVisible] = useState(false);
+  const [duplicates, setDuplicates] = useState<Duplicate[]>([]);
+  const [pending, setPending] = useState<Payload | null>(null);
+  const [duplicateError, setDuplicateError] = useState('');
 
   const { fromOrder } = useLocalSearchParams<{
     fromOrder?: string;
@@ -73,128 +89,103 @@ export default function NewClient() {
     };
   }, []);
 
-  const handleCreate = async () => {
-    if (!token || creating) {
-      return;
-    }
+  const disabled = creating || duplicateVisible || modalClosing || destination !== null;
 
-    if (!name.trim()) {
-      Alert.alert(
-        'Ошибка',
-        'Введите имя клиента'
-      );
-      return;
-    }
+  usePreventRemove(destination === null && (creating || duplicateVisible || !!name || !!phone), ({ data }) => {
+    if (lock.current || duplicateVisible || exitLock.current) return;
+    exitLock.current = true;
+    Alert.alert('Несохранённые изменения', 'Выйти без сохранения клиента?', [
+      { text: 'Продолжить', style: 'cancel', onPress: () => { exitLock.current = false; } },
+      { text: 'Не сохранять', style: 'destructive', onPress: () => {
+        exitLock.current = false;
+        navigation.dispatch(data.action);
+      } },
+    ], { cancelable: false });
+  });
 
+  useEffect(() => {
+    if (!destination || duplicateVisible || modalClosing) return;
+    if (fromOrder === 'true') {
+      router.replace({ pathname: '/new-order', params: { clientId: destination } });
+    } else {
+      router.replace('/clients');
+    }
+  }, [destination, duplicateVisible, modalClosing, fromOrder]);
+
+  const finish = (id: string) => {
+    Keyboard.dismiss();
+    setDestination(id);
+  };
+
+  const submit = async (payload: Payload) => {
+    if (!token || lock.current || destination) return;
+    lock.current = true;
+    setCreating(true);
+    setDuplicateError('');
     try {
-      setCreating(true);
-
-      const newClient = await createClient(
-        token,
-        {
-          name: name.trim(),
-          phone: phone.trim() || undefined,
-        }
-      );
-
-      Keyboard.dismiss();
-
-      if (fromOrder === 'true') {
-        router.replace({
-          pathname: '/new-order',
-          params: {
-            clientId: newClient.id,
-          },
-        });
-      } else {
-        router.replace('/clients');
+      const client = await createClient(token, payload);
+      if (duplicateVisible) {
+        await new Promise<void>(resolve => setTimeout(resolve, 300));
+        setModalClosing(Platform.OS === 'ios');
+        setDuplicateVisible(false);
       }
+      finish(client.id);
     } catch (error) {
-      console.error(error);
-
-      Alert.alert(
-        'Ошибка',
-        'Не удалось создать клиента'
-      );
+      if (error instanceof ApiError && error.code === 'DUPLICATE_CLIENT_PHONE' && !payload.allow_duplicate) {
+        setPending(payload);
+        setDuplicates(Array.isArray(error.data?.duplicates) ? error.data.duplicates : []);
+        setDuplicateVisible(true);
+      } else {
+        const message = error instanceof Error ? error.message : 'Не удалось создать клиента';
+        if (duplicateVisible) setDuplicateError(message);
+        else Alert.alert('Ошибка', message);
+      }
     } finally {
+      lock.current = false;
       setCreating(false);
     }
   };
 
+  const handleCreate = () => {
+    if (disabled || lock.current || !token) return;
+    if (!name.trim()) { Alert.alert('Ошибка', 'Введите имя клиента'); return; }
+    let digits = phone.replace(/\D/g, '');
+    if (digits.length === 11 && digits.startsWith('8')) digits = '7' + digits.slice(1);
+    if (!/^[+\d\s()-]+$/.test(phone.trim()) || digits.length < 7 || digits.length > 15) {
+      Alert.alert('Ошибка', 'Введите корректный номер телефона (от 7 до 15 цифр)');
+      return;
+    }
+    Keyboard.dismiss();
+    void submit({ name: name.trim(), phone: digits });
+  };
+
   const handlePickContact = async () => {
-    if (!token || creating) {
-      return;
-    }
-
-    const { status } =
-      await Contacts.requestPermissionsAsync();
-
-    if (status !== 'granted') {
-      Alert.alert(
-        'Доступ к контактам',
-        'Разрешите доступ к контактам в настройках iPhone.'
-      );
-      return;
-    }
-
-    const contact =
-      await Contacts.presentContactPickerAsync();
-
-    if (!contact) {
-      return;
-    }
-
-    const contactName = [
-      contact.firstName,
-      contact.lastName,
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .trim();
-
-    const contactPhone =
-      contact.phoneNumbers?.[0]?.number || '';
-
-    if (!contactName) {
-      Alert.alert(
-        'Ошибка',
-        'У выбранного контакта нет имени.'
-      );
-      return;
-    }
-
+    if (!token || disabled || lock.current) return;
+    lock.current = true;
+    setCreating(true);
+    Keyboard.dismiss();
     try {
-      setCreating(true);
-
-      const newClient = await createClient(
-        token,
-        {
-          name: contactName,
-          phone: contactPhone || undefined,
-        }
-      );
-
-      Keyboard.dismiss();
-
-      if (fromOrder === 'true') {
-        router.replace({
-          pathname: '/new-order',
-          params: {
-            clientId: newClient.id,
-          },
-        });
-      } else {
-        router.back();
+      const { status } = await Contacts.requestPermissionsAsync();
+      if (status !== 'granted') {
+        Alert.alert('Доступ к контактам', 'Разрешите доступ к контактам в настройках iPhone.');
+        return;
       }
+      const contact = await Contacts.presentContactPickerAsync();
+      if (!contact) return;
+      setName([contact.firstName, contact.lastName].filter(Boolean).join(' ').trim() || contact.name || '');
+      setPhone(contact.phoneNumbers?.[0]?.number || '');
     } catch (error) {
-      console.error(error);
-
-      Alert.alert(
-        'Ошибка',
-        'Не удалось добавить клиента'
-      );
+      Alert.alert('Ошибка', error instanceof Error ? error.message : 'Не удалось открыть контакты');
     } finally {
+      lock.current = false;
       setCreating(false);
+    }
+  };
+
+  const closeDuplicate = () => {
+    if (!lock.current) {
+      setModalClosing(Platform.OS === 'ios');
+      setDuplicateVisible(false);
     }
   };
 
@@ -253,10 +244,10 @@ export default function NewClient() {
         <Pressable
           style={[
             styles.contactCard,
-            creating && styles.disabledCard,
+            disabled && styles.disabledCard,
           ]}
           onPress={handlePickContact}
-          disabled={creating}
+          disabled={disabled}
         >
           <View style={styles.contactIcon}>
             <Text style={styles.contactIconText}>
@@ -309,7 +300,7 @@ export default function NewClient() {
               placeholderTextColor="#999999"
               value={name}
               onChangeText={setName}
-              editable={!creating}
+              editable={!disabled}
               autoCapitalize="words"
               returnKeyType="next"
             />
@@ -331,7 +322,7 @@ export default function NewClient() {
               value={phone}
               onChangeText={setPhone}
               keyboardType="phone-pad"
-              editable={!creating}
+              editable={!disabled}
             />
           </View>
         </View>
@@ -339,10 +330,10 @@ export default function NewClient() {
         <Pressable
           style={[
             styles.createButton,
-            creating && styles.buttonDisabled,
+            disabled && styles.buttonDisabled,
           ]}
           onPress={() => void handleCreate()}
-          disabled={creating}
+          disabled={disabled}
         >
           {creating ? (
             <ActivityIndicator
@@ -356,11 +347,51 @@ export default function NewClient() {
           )}
         </Pressable>
       </ScrollView>
+      <Modal visible={duplicateVisible} transparent animationType="fade"
+        onRequestClose={closeDuplicate} onDismiss={() => setModalClosing(false)}>
+        <View style={styles.overlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={closeDuplicate} disabled={creating} />
+          <View style={styles.dialog}>
+            <View style={styles.dialogIcon}><Feather name="users" size={24} color="#4287ED" /></View>
+            <Text style={styles.dialogTitle}>Клиент уже существует</Text>
+            <Text style={styles.dialogText}>Этот номер уже есть в базе. Выберите существующего клиента или создайте нового.</Text>
+            <ScrollView style={{ width: '100%', maxHeight: 220 }} keyboardShouldPersistTaps="handled">
+              {duplicates.map(client => (
+                <Pressable key={client.id} style={styles.duplicateRow}
+                  disabled={creating || !client.is_active}
+                  onPress={() => {
+                    if (lock.current) return;
+                    setModalClosing(Platform.OS === 'ios');
+                    setDuplicateVisible(false);
+                    finish(client.id);
+                  }}>
+                  <Text style={styles.contactTitle}>{client.name}</Text>
+                  <Text style={styles.contactSubtitle}>{client.phone}{client.is_active ? '' : ' · В архиве (восстановите в списке клиентов)'}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            {!!duplicateError && <Text style={styles.errorText}>{duplicateError}</Text>}
+            <Pressable style={styles.duplicateConfirm} disabled={creating || !pending} onPress={() => pending && void submit({ ...pending, allow_duplicate: true })}>
+              {creating ? <ActivityIndicator color="#FFF" /> : <Text style={styles.createButtonText}>Создать всё равно</Text>}
+            </Pressable>
+            <Pressable style={styles.duplicateCancel} disabled={creating} onPress={closeDuplicate}><Text style={styles.contactTitle}>Отмена</Text></Pressable>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
+  overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.35)', justifyContent: 'center', alignItems: 'center', paddingHorizontal: 24 },
+  dialog: { width: '100%', maxWidth: 340, maxHeight: '85%', borderRadius: 22, padding: 22, backgroundColor: '#FFF', alignItems: 'center', gap: 12 },
+  dialogIcon: { width: 54, height: 54, borderRadius: 27, backgroundColor: '#EEF6FF', alignItems: 'center', justifyContent: 'center' },
+  dialogTitle: { fontSize: 20, fontWeight: '700', color: '#111', textAlign: 'center' },
+  dialogText: { fontSize: 14, lineHeight: 21, color: '#777', textAlign: 'center' },
+  duplicateRow: { padding: 12, borderRadius: 12, backgroundColor: '#F7F7F7', marginBottom: 8 },
+  duplicateConfirm: { width: '100%', minHeight: 48, borderRadius: 12, backgroundColor: '#4287ED', alignItems: 'center', justifyContent: 'center' },
+  duplicateCancel: { width: '100%', minHeight: 48, borderRadius: 12, backgroundColor: '#F1F1F1', alignItems: 'center', justifyContent: 'center' },
+  errorText: { color: '#B83A3A', fontSize: 13, textAlign: 'center' },
   safeArea: {
     flex: 1,
     backgroundColor: '#FFFFFF',
